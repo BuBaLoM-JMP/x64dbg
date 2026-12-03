@@ -168,7 +168,8 @@ void ModEnum(const std::function<void(const MODINFO &)> & cbEnum);
 
 MODULEPARTY ModGetParty(duint Address);
 void ModSetParty(duint Address, MODULEPARTY Party);
-void ModCacheSave(JSON root);
+class DbJsonWriter;
+void ModCacheSave(DbJsonWriter & writer);
 void ModCacheLoad(JSON root);
 void ModCacheClear(bool Terminating);
 bool ModRelocationsFromAddr(duint Address, std::vector<MODRELOCATIONINFO> & Relocations);

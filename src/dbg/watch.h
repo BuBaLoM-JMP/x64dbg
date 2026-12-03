@@ -76,5 +76,6 @@ WATCHVARTYPE WatchGetType(unsigned int id);
 void WatchSetType(unsigned int id, WATCHVARTYPE type);
 std::vector<WATCHINFO> WatchGetList();
 
-void WatchCacheSave(JSON root); // Save watch data to database
+class DbJsonWriter;
+void WatchCacheSave(DbJsonWriter & writer); // Save watch data to database
 void WatchCacheLoad(JSON root); // Load watch data from database

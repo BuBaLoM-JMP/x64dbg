@@ -1,4 +1,6 @@
 #include "TraceRecord.h"
+#include "database_writer.h"
+#include "database_profiler.h"
 #include "module.h"
 #include "memory.h"
 #include "threading.h"
@@ -615,14 +617,18 @@ bool TraceRecordManager::enableTraceRecording(bool enabled, const char* fileName
     }
 }
 
-void TraceRecordManager::saveToDb(JSON root)
+void TraceRecordManager::saveToDb(DbJsonWriter & writer)
 {
     EXCLUSIVE_ACQUIRE(LockTraceRecord);
-    const JSON jsonTraceRecords = json_array();
+    DbProfiler::TableScope profile("tracerecord");
     const char* byteToHex = "0123456789ABCDEF";
+    bool started = false;
+    uint64_t entries = 0;
     for(auto i : TraceRecord)
     {
         JSON jsonObj = json_object();
+        if(!jsonObj)
+            break;
         if(i.second.moduleIndex != ~0)
         {
             json_object_set_new(jsonObj, "module", json_string(ModuleNames[i.second.moduleIndex].c_str()));
@@ -652,13 +658,31 @@ void TraceRecordManager::saveToDb(JSON root)
         }
         auto hex = StringUtils::ToCompressedHex(ptr, size);
         json_object_set_new(jsonObj, "data", json_string(hex.c_str()));
-        json_array_append_new(jsonTraceRecords, jsonObj);
-    }
-    if(json_array_size(jsonTraceRecords))
-        json_object_set(root, "tracerecord", jsonTraceRecords);
 
-    // Notify garbage collector
-    json_decref(jsonTraceRecords);
+        if(!started)
+        {
+            if(!writer.beginMember("tracerecord") || !writer.beginArray())
+            {
+                json_decref(jsonObj);
+                break;
+            }
+            started = true;
+        }
+        else
+        {
+            writer.separator();
+        }
+        writer.value(jsonObj);
+        json_decref(jsonObj);
+        entries++;
+        if(!writer.ok())
+            break;
+    }
+    if(started)
+    {
+        writer.endArray();
+        profile.entries(entries);
+    }
 }
 
 void TraceRecordManager::loadFromDb(JSON root)

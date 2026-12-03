@@ -313,6 +313,7 @@ set(dbg_SOURCES
 	"src/dbg/database_cb_batcher.cpp"
 	"src/dbg/database_cb_batcher.h"
 	"src/dbg/database_profiler.h"
+	"src/dbg/database_writer.h"
 	"src/dbg/datainst_helper.cpp"
 	"src/dbg/datainst_helper.h"
 	"src/dbg/dbghelp_safe.cpp"
