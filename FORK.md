@@ -5,13 +5,14 @@ upstream tree and adds a set of changes on top of the `development` branch. It i
 x64dbg build and is not endorsed by the x64dbg project; report problems with the changes described
 here in this fork, not upstream.
 
-Everything below is contained in the `improvements` branch (10 commits on top of upstream
-`development`). The branch is split into three areas:
+Everything below is contained in the `improvements` branch (11 commits on top of upstream
+`development`, currently `09fb6dc`). The branch is split into three areas:
 
 | Area | Commits |
 | --- | --- |
 | Analysis engine + database layer | `analysis:`, `database:` (7 commits) |
 | GUI: PE structures, memory regions, assembler | `gui:` (3 commits) |
+| Documentation (this file, `FORK_RU.md`, README link) | `docs:` (1 commit) |
 
 ## Analysis and database
 
@@ -102,11 +103,13 @@ live debuggee memory and against a file in a test harness.
 ## Verification
 
 - `BUILD_AND_TESTS_PASSED` for a CMake + Ninja x64 Release build of `exe`, `headless` and
-  `x64dbg_tests`; 84/84 headless tests pass.
-- The shipped distribution (commit `3c391fd`) was exercised by two UI acceptance scripts with
-  `=== failures: 0 ===` each: assembler (popup, `Fix`, NOP padding, Keep Size, block apply,
-  listing paste) and PE structures (parse from dump and from a region, report, field edit and
-  restore, auto-parse).
+  `x64dbg_tests`; 85/85 headless tests pass. The build was done after the branch was rebased onto
+  upstream `development` (`09fb6dc`), so it covers the current upstream engine as well.
+- The fork was first verified on a distribution built from the same GUI sources before that
+  rebase (the rebase added only upstream commits and touched no file this fork modifies):
+  two UI acceptance scripts, each with `=== failures: 0 ===`, exercised the assembler (popup,
+  `Fix`, NOP padding, Keep Size, block apply, listing paste) and the PE structures tab (parse from
+  dump and from a region, report, field edit and restore, auto-parse).
 - Analysis and database changes were checked for parity against the unmodified implementation:
   function list comparison, and upstream reading the fork's `.dd64` and reproducing all tables.
 - The PE parser was compared field-by-field with `dumpbin /headers` for PE32 and PE32+ samples.
