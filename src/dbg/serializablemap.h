@@ -9,6 +9,7 @@
 #include "jansson/jansson_x64dbg.h"
 #include "database_cb_batcher.h"
 #include "database_profiler.h"
+#include "database_writer.h"
 
 #include <string>
 #include <unordered_map>
@@ -256,26 +257,51 @@ public:
         }
     }
 
-    void CacheSave(JSON root) const
+    // Emits the table straight into the database document. Entries are
+    // serialized one at a time, so a table with millions of records never
+    // exists as a jansson tree.
+    void CacheSave(DbJsonWriter & writer) const
     {
         DbProfiler::TableScope profile(jsonKey());
         SHARED_ACQUIRE(TLock);
-        auto jsonValues = json_array();
+        if(mMap.empty())
+            return;
+
         TSerializer serializer;
-        uint64_t index = 0;
+        JSON jsonValue = json_object();
+        if(!jsonValue)
+            return;
+
+        bool started = false;
+        uint64_t entries = 0;
         for(const auto & itr : mMap)
         {
-            DbProfiler::EntryScope entryProfile(jsonKey(), index++);
-            auto jsonValue = json_object();
+            DbProfiler::EntryScope entryProfile(jsonKey(), entries);
+            json_object_clear(jsonValue);
             serializer.SetJson(jsonValue);
-            if(serializer.Save(itr.second))
-                json_array_append(jsonValues, jsonValue);
-            json_decref(jsonValue);
+            if(!serializer.Save(itr.second))
+                continue;
+            if(!started)
+            {
+                if(!writer.beginMember(jsonKey()) || !writer.beginArray())
+                    break;
+                started = true;
+            }
+            else if(!writer.separator())
+            {
+                break;
+            }
+            writer.value(jsonValue);
+            if(!writer.ok())
+                break;
+            entries++;
         }
-        profile.entries(json_array_size(jsonValues));
-        if(json_array_size(jsonValues))
-            json_object_set(root, jsonKey(), jsonValues);
-        json_decref(jsonValues);
+        if(started)
+        {
+            writer.endArray();
+            profile.entries(entries);
+        }
+        json_decref(jsonValue);
     }
 
     void CacheLoad(JSON root, const char* keyprefix = nullptr)
@@ -285,10 +311,38 @@ public:
         if(!jsonValues)
             return;
         profile.entries(json_array_size(jsonValues));
+        CacheLoadArray(jsonValues);
+    }
+
+    // Loads entries out of an array the caller owns. Used by the streaming loader,
+    // which parses one chunk at a time and frees it right after it was consumed,
+    // so a table with millions of records never exists as a jansson tree.
+    void CacheLoadArray(JSON jsonValues)
+    {
+        DbProfiler::TableScope profile(jsonKey());
+        profile.entries(json_array_size(jsonValues));
         auto active = DbCallbackBatcher::IsActive(true);
         size_t i;
         JSON jsonValue;
         TSerializer deserializer;
+
+        if(!active)
+        {
+            // No plugin asked for per-entry notifications: hold the exclusive lock
+            // once for the whole table. A large database has millions of entries,
+            // and acquiring the lock per entry dominated the load path.
+            EXCLUSIVE_ACQUIRE(TLock);
+            json_array_foreach(jsonValues, i, jsonValue)
+            {
+                DbProfiler::EntryScope entryProfile(jsonKey(), i);
+                deserializer.SetJson(jsonValue);
+                TValue value;
+                if(deserializer.Load(value))
+                    addNoLock(value);
+            }
+            return;
+        }
+
         json_array_foreach(jsonValues, i, jsonValue)
         {
             DbProfiler::EntryScope entryProfile(jsonKey(), i);

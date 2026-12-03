@@ -24,6 +24,7 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace JsonParallel
@@ -31,7 +32,13 @@ namespace JsonParallel
     // Arrays smaller than this are not worth splitting; fragments aim for this size.
     constexpr size_t MinParallelArrayBytes = 4u * 1024u * 1024u;
     constexpr size_t TargetChunkBytes = 2u * 1024u * 1024u;
-    constexpr size_t MaxThreads = 8;
+    constexpr size_t MaxThreads = 24;
+    // Chunk size for the streaming loader: small enough to keep the peak tree
+    // memory low, large enough to amortize the thread hand-off.
+    constexpr size_t StreamingChunkBytes = 1u * 1024u * 1024u;
+    // Below this many bytes of parallel work the thread hand-off costs more than
+    // it saves.
+    constexpr size_t MinBytesPerThread = 2u * 1024u * 1024u;
 
     struct Stats
     {
@@ -241,16 +248,18 @@ namespace JsonParallel
         bool ok = false;
     };
 
-    inline unsigned threadCount(size_t chunkCount)
+    inline unsigned threadCount(size_t chunkCount, size_t workBytes = 0)
     {
         auto hardware = std::thread::hardware_concurrency();
         if(hardware == 0)
             hardware = 1;
-        const size_t wanted = std::min<size_t>({ size_t(hardware), MaxThreads, chunkCount });
+        size_t wanted = std::min<size_t>({ size_t(hardware), MaxThreads, chunkCount });
+        if(workBytes)
+            wanted = std::min<size_t>(wanted, std::max<size_t>(1, workBytes / MinBytesPerThread));
         return unsigned(std::max<size_t>(1, wanted));
     }
 
-    inline void runChunks(std::vector<Chunk> & chunks)
+    inline void runChunks(std::vector<Chunk> & chunks, unsigned threads)
     {
         std::atomic<size_t> next(0);
         const auto worker = [&chunks, &next]()
@@ -266,7 +275,12 @@ namespace JsonParallel
             }
         };
 
-        const unsigned threads = threadCount(chunks.size());
+        if(threads <= 1)
+        {
+            worker();
+            return;
+        }
+
         std::vector<std::thread> pool;
         pool.reserve(threads);
         for(unsigned i = 0; i < threads; i++)
@@ -358,7 +372,8 @@ namespace JsonParallel
         if(chunks.empty())
             return nullptr;
 
-        runChunks(chunks);
+        const unsigned threads = threadCount(chunks.size(), parallelBytes);
+        runChunks(chunks, threads);
         for(const auto & chunk : chunks)
         {
             if(!chunk.ok)
@@ -371,7 +386,7 @@ namespace JsonParallel
         if(stats)
         {
             stats->chunks = chunks.size();
-            stats->threads = threadCount(chunks.size());
+            stats->threads = threads;
             stats->parallelBytes = parallelBytes;
             stats->serialBytes = size - parallelBytes;
         }
@@ -421,4 +436,243 @@ namespace JsonParallel
 
         return root;
     }
+
+    // Streaming loader for the largest tables.
+    //
+    // The whole-document path above still materializes every table as a jansson
+    // tree. For a database with millions of xrefs that tree needs gigabytes and
+    // takes seconds to build *and* seconds to free, which dominates both save and
+    // load. This class instead parses everything except the named tables; those
+    // stay in the buffer and are handed out in chunks, so the caller can
+    // deserialize them batch by batch while only a few chunks exist at a time.
+    class Document
+    {
+    public:
+        /**
+        \brief Parses the document, leaving the tables listed in deferredKeys unparsed.
+
+        \return The root object (without the deferred tables), or nullptr when the
+        document does not have the expected shape - the caller then falls back to
+        the regular whole-document load.
+        */
+        JSON parse(const char* data, size_t size, const char* const* deferredKeys, size_t deferredCount)
+        {
+            mData = data;
+            mSize = size;
+            mDeferred.clear();
+
+            std::vector<Member> members;
+            if(!scanRootMembers(data, size, members) || members.empty())
+                return nullptr;
+
+            JSON root = json_object();
+            if(!root)
+                return nullptr;
+
+            for(const auto & member : members)
+            {
+                if(member.escapedKey || data[member.valueBegin] == '\0')
+                {
+                    json_decref(root);
+                    return nullptr;
+                }
+
+                const std::string key = keyOf(data, member);
+                bool deferred = false;
+                for(size_t i = 0; i < deferredCount; i++)
+                {
+                    if(key == deferredKeys[i])
+                    {
+                        deferred = true;
+                        break;
+                    }
+                }
+
+                if(deferred)
+                {
+                    if(data[member.valueBegin] != '[')
+                    {
+                        json_decref(root);
+                        return nullptr;
+                    }
+                    mDeferred[key] = { member.valueBegin, member.valueEnd };
+                    continue;
+                }
+
+                JSON value = json_loadb(data + member.valueBegin, member.valueEnd - member.valueBegin,
+                                        JSON_DECODE_ANY, nullptr);
+                if(!value)
+                {
+                    json_decref(root);
+                    return nullptr;
+                }
+                json_object_set_new(root, key.c_str(), value);
+            }
+
+            return root;
+        }
+
+        bool deferred(const char* key) const
+        {
+            return mDeferred.find(key) != mDeferred.end();
+        }
+
+        /**
+        \brief Splits a deferred table into chunks, parses them in parallel batches and
+        invokes onChunk(array) for every parsed chunk, in document order.
+
+        \param key Table name.
+        \param onChunk Called with an array of entries; it must not retain the array.
+        \param stats Optional counters.
+        \return false when a chunk could not be parsed.
+        */
+        template<class TFn>
+        bool forEachChunk(const char* key, TFn onChunk, Stats* stats = nullptr)
+        {
+            auto found = mDeferred.find(key);
+            if(found == mDeferred.end())
+                return true;
+
+            std::vector<Element> elements;
+            if(!scanArrayElements(mData, mSize, found->second.valueBegin, found->second.valueEnd, elements))
+                return false;
+            if(elements.empty())
+                return true;
+
+            // Chunk texts, split at element boundaries.
+            std::vector<Chunk> chunks;
+            size_t parallelBytes = 0;
+            size_t groupStart = elements.front().begin;
+            size_t groupBytes = 0;
+            for(size_t e = 0; e < elements.size(); e++)
+            {
+                groupBytes += elements[e].end - elements[e].begin;
+                const bool last = e + 1 == elements.size();
+                if(!last && groupBytes < StreamingChunkBytes)
+                    continue;
+
+                Chunk chunk;
+                chunk.text.reserve(elements[e].end - groupStart + 2);
+                chunk.text.push_back('[');
+                chunk.text.append(mData + groupStart, elements[e].end - groupStart);
+                chunk.text.push_back(']');
+                parallelBytes += elements[e].end - groupStart;
+                chunks.push_back(std::move(chunk));
+
+                if(!last)
+                {
+                    groupStart = elements[e + 1].begin;
+                    groupBytes = 0;
+                }
+            }
+
+            const unsigned threads = threadCount(chunks.size(), parallelBytes);
+
+            // Pipeline: the workers parse ahead while the caller consumes the chunks
+            // in document order. Memory stays bounded by the read-ahead window, and
+            // parsing overlaps with deserialization instead of stalling behind it.
+            struct Slot
+            {
+                std::string text;
+                JSON array = nullptr;
+                std::atomic<bool> ready { false };
+            };
+            std::vector<Slot> slots(chunks.size());
+            for(size_t i = 0; i < chunks.size(); i++)
+                slots[i].text = std::move(chunks[i].text);
+            chunks.clear();
+
+            const size_t readAhead = std::max<size_t>(2, size_t(threads));
+            std::atomic<size_t> parseNext(0);
+            std::atomic<size_t> consumed(0);
+            std::atomic<bool> aborted(false);
+
+            const auto worker = [&]()
+            {
+                for(;;)
+                {
+                    const size_t index = parseNext.fetch_add(1, std::memory_order_relaxed);
+                    if(index >= slots.size() || aborted.load(std::memory_order_relaxed))
+                        return;
+                    // Back-pressure: do not run further ahead than the window.
+                    while(!aborted.load(std::memory_order_relaxed) && index >= consumed.load(std::memory_order_relaxed) + readAhead)
+                        std::this_thread::yield();
+
+                    auto & slot = slots[index];
+                    slot.array = json_loadb(slot.text.data(), slot.text.size(), JSON_DECODE_ANY, nullptr);
+                    slot.text.clear();
+                    slot.text.shrink_to_fit();
+                    slot.ready.store(true, std::memory_order_release);
+                }
+            };
+
+            std::vector<std::thread> pool;
+            pool.reserve(threads > 1 ? threads : 0);
+            if(threads <= 1)
+            {
+                worker();
+            }
+            else
+            {
+                for(unsigned i = 0; i < threads; i++)
+                    pool.emplace_back(worker);
+            }
+
+            bool success = true;
+            size_t parsed = 0;
+            for(size_t i = 0; i < slots.size(); i++)
+            {
+                while(!slots[i].ready.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+
+                JSON array = slots[i].array;
+                slots[i].array = nullptr;
+                if(!array)
+                {
+                    success = false;
+                    aborted.store(true, std::memory_order_relaxed);
+                }
+                else
+                {
+                    parsed++;
+                    success = onChunk(array);
+                    json_decref(array);
+                    if(!success)
+                        aborted.store(true, std::memory_order_relaxed);
+                }
+
+                consumed.store(i + 1, std::memory_order_release);
+                if(!success)
+                    break;
+            }
+
+            aborted.store(true, std::memory_order_relaxed);
+            // Let the workers notice the abort: they are either parsing a chunk or
+            // spinning in the back-pressure loop, both observe the flag.
+            consumed.store(slots.size(), std::memory_order_release);
+            for(auto & thread : pool)
+                thread.join();
+
+            if(stats)
+            {
+                stats->chunks += parsed;
+                stats->threads = threads;
+                stats->parallelBytes += parallelBytes;
+                stats->serialBytes = mSize - parallelBytes;
+            }
+
+            return success;
+        }
+
+    private:
+        struct Span
+        {
+            size_t valueBegin;
+            size_t valueEnd;
+        };
+
+        const char* mData = nullptr;
+        size_t mSize = 0;
+        std::unordered_map<std::string, Span> mDeferred;
+    };
 }

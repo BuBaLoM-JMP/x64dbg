@@ -13,7 +13,8 @@ bool ArgumentGet(duint Address, duint* Start = nullptr, duint* End = nullptr, du
 bool ArgumentOverlaps(duint Start, duint End);
 bool ArgumentDelete(duint Address);
 void ArgumentDelRange(duint Start, duint End, bool DeleteManual = false);
-void ArgumentCacheSave(JSON Root);
+class DbJsonWriter;
+void ArgumentCacheSave(DbJsonWriter & writer);
 void ArgumentCacheLoad(JSON Root);
 void ArgumentClear(bool Terminating);
 void ArgumentGetList(std::vector<ARGUMENTSINFO> & list);

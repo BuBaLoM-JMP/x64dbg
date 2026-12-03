@@ -1,4 +1,5 @@
 #include "database_cb_batcher.h"
+#include "database_writer.h"
 #include "ntdll/ntdll.h"
 #include "module.h"
 #include "filemap.h"
@@ -1492,9 +1493,9 @@ void ModSetParty(duint Address, MODULEPARTY Party)
         modulePartyInfo.Delete(module->hash); // Don't need to save the default party
 }
 
-void ModCacheSave(JSON root)
+void ModCacheSave(DbJsonWriter & writer)
 {
-    modulePartyInfo.CacheSave(root);
+    modulePartyInfo.CacheSave(writer);
 }
 
 void ModCacheLoad(JSON root)

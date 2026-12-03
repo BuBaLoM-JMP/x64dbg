@@ -1,4 +1,6 @@
 #include "loop.h"
+#include "database_writer.h"
+#include "database_profiler.h"
 #include "_plugins.h"
 #include "memory.h"
 #include "plugin_loader.h"
@@ -269,43 +271,60 @@ bool LoopDelete(int Depth, duint Address)
     return true;
 }
 
-void LoopCacheSave(JSON Root)
+void LoopCacheSave(DbJsonWriter & writer)
 {
     EXCLUSIVE_ACQUIRE(LockLoops);
+    DbProfiler::TableScope profile("loops");
 
-    // Create the root JSON objects
-    const JSON jsonLoops = json_array();
-    const JSON jsonAutoLoops = json_array();
-
-    // Write all entries
-    for(auto & itr : loops)
+    // "loops" holds the manual entries, "autoloops" the automatically detected
+    // ones. Both are streamed entry by entry into the database document.
+    auto saveLoops = [&writer, &profile](const char* key, bool manual)
     {
-        const LOOPSINFO & currentLoop = itr.second;
-        JSON currentJson = json_object();
+        bool started = false;
+        uint64_t entries = 0;
+        for(const auto & itr : loops)
+        {
+            const LOOPSINFO & currentLoop = itr.second;
+            if(currentLoop.manual != manual)
+                continue;
 
-        json_object_set_new(currentJson, "module", json_string(currentLoop.mod().c_str()));
-        json_object_set_new(currentJson, "start", json_hex(currentLoop.start));
-        json_object_set_new(currentJson, "end", json_hex(currentLoop.end));
-        json_object_set_new(currentJson, "depth", json_integer(currentLoop.depth));
-        json_object_set_new(currentJson, "parent", json_hex(currentLoop.parent));
-        json_object_set_new(currentJson, "icount", json_hex(currentLoop.instructioncount));
+            JSON currentJson = json_object();
+            if(!currentJson)
+                return;
+            json_object_set_new(currentJson, "module", json_string(currentLoop.mod().c_str()));
+            json_object_set_new(currentJson, "start", json_hex(currentLoop.start));
+            json_object_set_new(currentJson, "end", json_hex(currentLoop.end));
+            json_object_set_new(currentJson, "depth", json_integer(currentLoop.depth));
+            json_object_set_new(currentJson, "parent", json_hex(currentLoop.parent));
+            json_object_set_new(currentJson, "icount", json_hex(currentLoop.instructioncount));
 
-        if(currentLoop.manual)
-            json_array_append_new(jsonLoops, currentJson);
-        else
-            json_array_append_new(jsonAutoLoops, currentJson);
-    }
+            if(!started)
+            {
+                if(!writer.beginMember(key) || !writer.beginArray())
+                {
+                    json_decref(currentJson);
+                    return;
+                }
+                started = true;
+            }
+            else
+            {
+                writer.separator();
+            }
+            writer.value(currentJson);
+            json_decref(currentJson);
+            entries++;
 
-    // Append a link to the global root
-    if(json_array_size(jsonLoops))
-        json_object_set(Root, "loops", jsonLoops);
+            if(!writer.ok())
+                return;
+        }
+        if(started)
+            writer.endArray();
+        profile.entries(entries);
+    };
 
-    if(json_array_size(jsonAutoLoops))
-        json_object_set(Root, "autoloops", jsonAutoLoops);
-
-    // Release memory/references
-    json_decref(jsonLoops);
-    json_decref(jsonAutoLoops);
+    saveLoops("loops", true);
+    saveLoops("autoloops", false);
 }
 
 void LoopCacheLoad(JSON Root)
