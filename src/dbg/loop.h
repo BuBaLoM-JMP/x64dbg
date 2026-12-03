@@ -24,7 +24,8 @@ bool LoopGet(int Depth, duint Address, duint* Start = nullptr, duint* End = null
 bool LoopOverlaps(int Depth, duint Start, duint End, int* FinalDepth, duint* FinalStart = nullptr, duint* FinalEnd = nullptr);
 void LoopDeleteRange(duint Start, duint End);
 bool LoopDelete(int Depth, duint Address);
-void LoopCacheSave(JSON Root);
+class DbJsonWriter;
+void LoopCacheSave(DbJsonWriter & writer);
 void LoopCacheLoad(JSON Root);
 bool LoopEnum(LOOPSINFO* List, size_t* Size);
 void LoopClear(bool Terminating);

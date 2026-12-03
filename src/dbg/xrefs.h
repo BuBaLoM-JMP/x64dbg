@@ -16,7 +16,9 @@ duint XrefGetCount(duint Address);
 XREFTYPE XrefGetType(duint Address);
 bool XrefDeleteAll(duint Address);
 void XrefDelRange(duint Start, duint End);
-void XrefCacheSave(JSON Root);
+class DbJsonWriter;
+void XrefCacheSave(DbJsonWriter & writer);
+void XrefCacheLoadArray(JSON jsonValues);
 void XrefCacheLoad(JSON Root);
 void XrefClear(bool Terminating);
 

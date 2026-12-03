@@ -1,4 +1,5 @@
 #include "argument.h"
+#include "database_writer.h"
 #include "module.h"
 #include "memory.h"
 #include "threading.h"
@@ -113,9 +114,9 @@ void ArgumentDelRange(duint Start, duint End, bool DeleteManual)
     }
 }
 
-void ArgumentCacheSave(JSON Root)
+void ArgumentCacheSave(DbJsonWriter & writer)
 {
-    arguments.CacheSave(Root);
+    arguments.CacheSave(writer);
 }
 
 void ArgumentCacheLoad(JSON Root)

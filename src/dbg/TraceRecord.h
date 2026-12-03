@@ -6,6 +6,7 @@
 #include "jansson/jansson_x64dbg.h"
 #include <zydis_wrapper.h>
 
+class DbJsonWriter;
 class TraceRecordManager
 {
 public:
@@ -65,7 +66,7 @@ public:
     bool isTraceRecordingEnabled();
     bool enableTraceRecording(bool enabled, const char* fileName);
 
-    void saveToDb(JSON root);
+    void saveToDb(DbJsonWriter & writer);
     void loadFromDb(JSON root);
 private:
     // An enumerated value indicating this byte is either start of instruction, middle of instruction, end of instruction, or part of overlapped instruction.

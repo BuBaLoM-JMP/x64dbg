@@ -121,22 +121,48 @@ void efree(void* ptr, const char* reason)
 #endif //ENABLE_MEM_TRACE
 }
 
+/**
+\brief Selects the allocator used for the jansson tree.
+*
+* jansson allocates one small block per node, string and array slot, so a database
+* with a few million xrefs performs tens of millions of allocations while parsing,
+* building and dumping the tree. emalloc() (GlobalAlloc plus a full memset) is
+* noticeably slower and needs more memory per block than the CRT heap, but it is
+* what the debugger has always used and what ENABLE_MEM_TRACE relies on. The
+* allocator is therefore switchable so both can be measured in one binary:
+*   X64DBG_JSON_HEAP=legacy   -> emalloc()/efree()
+*   (default)                 -> malloc()/free()
+* A jansson block is only ever released by json_free()/json_decref(), never by
+* efree(), so both allocators are self-consistent.
+*/
+static bool jsonUsesCRTHeap()
+{
+    static const bool value = []
+    {
+        char buffer[16] = "";
+        size_t required = 0;
+        if(getenv_s(&required, buffer, sizeof(buffer), "X64DBG_JSON_HEAP") != 0)
+            return true; // default: CRT heap
+        return _stricmp(buffer, "legacy") != 0;
+    }();
+    return value;
+}
+
 void* json_malloc(size_t size)
 {
-#ifdef ENABLE_MEM_TRACE
-    return emalloc(size, "json:ptr");
-#else
+    if(jsonUsesCRTHeap())
+        return malloc(size);
     return emalloc(size);
-#endif
 }
 
 void json_free(void* ptr)
 {
-#ifdef ENABLE_MEM_TRACE
-    return efree(ptr, "json:ptr");
-#else
-    return efree(ptr);
-#endif
+    if(jsonUsesCRTHeap())
+    {
+        free(ptr);
+        return;
+    }
+    efree(ptr);
 }
 
 /**

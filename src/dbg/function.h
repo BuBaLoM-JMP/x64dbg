@@ -14,8 +14,10 @@ bool FunctionGet(duint Address, duint* Start = nullptr, duint* End = nullptr, du
 bool FunctionOverlaps(duint Start, duint End);
 bool FunctionDelete(duint Address);
 void FunctionDelRange(duint Start, duint End, bool DeleteManual = false);
-void FunctionCacheSave(JSON Root);
+class DbJsonWriter;
+void FunctionCacheSave(DbJsonWriter & writer);
 void FunctionCacheLoad(JSON Root);
+void FunctionCacheLoadArray(JSON jsonValues);
 bool FunctionEnum(FUNCTIONSINFO* List, size_t* Size);
 void FunctionClear(bool Terminating);
 void FunctionGetList(std::vector<FUNCTIONSINFO> & list);

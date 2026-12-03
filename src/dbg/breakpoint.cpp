@@ -5,6 +5,8 @@
  */
 
 #include "breakpoint.h"
+#include "database_writer.h"
+#include "database_profiler.h"
 #include "memory.h"
 #include "threading.h"
 #include "module.h"
@@ -892,12 +894,14 @@ void BpToBridge(const BREAKPOINT* Bp, BRIDGEBP* BridgeBp)
     BridgeBp->typeEx = (unsigned char)BpToBridgeTypeEx(*Bp);
 }
 
-void BpCacheSave(JSON Root)
+void BpCacheSave(DbJsonWriter & writer)
 {
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
+    DbProfiler::TableScope profile("breakpoints");
 
-    // Create a JSON array to store each sub-object with a breakpoint
-    const JSON jsonBreakpoints = json_array();
+    // Stream one object per breakpoint into the database document.
+    bool started = false;
+    uint64_t entries = 0;
 
     // Loop all breakpoints
     for(const auto & i : breakpoints)
@@ -909,6 +913,8 @@ void BpCacheSave(JSON Root)
             continue;
 
         JSON jsonObj = json_object();
+        if(!jsonObj)
+            break;
         json_object_set_new(jsonObj, "address", json_hex(breakpoint.addr));
         json_object_set_new(jsonObj, "enabled", json_boolean(breakpoint.enabled));
 
@@ -930,14 +936,32 @@ void BpCacheSave(JSON Root)
         json_object_set_new(jsonObj, "logFile", json_string(breakpoint.logFile));
         json_object_set_new(jsonObj, "fastResume", json_boolean(breakpoint.fastResume));
         json_object_set_new(jsonObj, "silent", json_boolean(breakpoint.silent));
-        json_array_append_new(jsonBreakpoints, jsonObj);
+
+        if(!started)
+        {
+            if(!writer.beginMember("breakpoints") || !writer.beginArray())
+            {
+                json_decref(jsonObj);
+                break;
+            }
+            started = true;
+        }
+        else
+        {
+            writer.separator();
+        }
+        writer.value(jsonObj);
+        json_decref(jsonObj);
+        entries++;
+        if(!writer.ok())
+            break;
     }
 
-    if(json_array_size(jsonBreakpoints))
-        json_object_set(Root, "breakpoints", jsonBreakpoints);
-
-    // Notify garbage collector
-    json_decref(jsonBreakpoints);
+    if(started)
+    {
+        writer.endArray();
+        profile.entries(entries);
+    }
 }
 
 template<size_t Count>

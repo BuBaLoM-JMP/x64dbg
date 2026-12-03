@@ -49,7 +49,8 @@ typedef struct
 void showcommandlineerror(cmdline_error_t* cmdline_error);
 bool isCmdLineEmpty();
 char* getCommandLineArgs();
-void CmdLineCacheSave(JSON Root, const String & cacheFile);
+class DbJsonWriter;
+void CmdLineCacheSave(DbJsonWriter & writer, const String & cacheFile);
 void CmdLineCacheLoad(JSON Root);
 void copyCommandLine(const char* cmdLine);
 bool setCommandLine();

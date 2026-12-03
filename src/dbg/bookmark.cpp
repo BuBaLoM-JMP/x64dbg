@@ -1,4 +1,5 @@
 #include "bookmark.h"
+#include "database_writer.h"
 #include "database_cb_batcher.h"
 
 struct BookmarkSerializer : AddrInfoSerializer<BOOKMARKSINFO>
@@ -52,9 +53,9 @@ void BookmarkDelRange(duint Start, duint End, bool Manual)
     bookmarks.DeleteRange(Start, End, Manual);
 }
 
-void BookmarkCacheSave(JSON Root)
+void BookmarkCacheSave(DbJsonWriter & writer)
 {
-    bookmarks.CacheSave(Root);
+    bookmarks.CacheSave(writer);
 }
 
 void BookmarkCacheLoad(JSON Root)

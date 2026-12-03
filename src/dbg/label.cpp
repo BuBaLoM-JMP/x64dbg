@@ -1,4 +1,5 @@
 #include "label.h"
+#include "database_writer.h"
 #include "database_cb_batcher.h"
 
 struct LabelSerializer : AddrInfoSerializer<LABELSINFO>
@@ -136,9 +137,9 @@ void LabelDelRange(duint Start, duint End, bool Manual)
     }
 }
 
-void LabelCacheSave(JSON Root)
+void LabelCacheSave(DbJsonWriter & writer)
 {
-    labels.CacheSave(Root);
+    labels.CacheSave(writer);
 }
 
 void LabelCacheLoad(JSON Root)

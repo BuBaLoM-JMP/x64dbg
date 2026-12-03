@@ -1,4 +1,5 @@
 #include "commandline.h"
+#include "database_writer.h"
 #include "threading.h"
 #include "memory.h"
 #include "debugger.h"
@@ -81,7 +82,7 @@ char* getCommandLineArgs()
     return args ? args + 1 : nullptr;
 }
 
-void CmdLineCacheSave(JSON Root, const String & cacheFile)
+void CmdLineCacheSave(DbJsonWriter & writer, const String & cacheFile)
 {
     EXCLUSIVE_ACQUIRE(LockCmdLine);
 
@@ -92,10 +93,12 @@ void CmdLineCacheSave(JSON Root, const String & cacheFile)
     if(!strlen(commandLine))
         return;
 
-    // Create a JSON array to store each sub-object with a breakpoint
-    const JSON jsonCmdLine = json_object();
-    json_object_set_new(jsonCmdLine, "cmdLine", json_string(commandLine));
-    json_object_set_new(Root, "commandLine", jsonCmdLine);
+    if(!writer.beginMember("commandLine"))
+        return;
+    writer.beginObject();
+    if(writer.beginMember("cmdLine"))
+        writer.value(commandLine);
+    writer.endObject();
 }
 
 void CmdLineCacheLoad(JSON Root)
@@ -140,4 +143,3 @@ bool SetCommandLine()
 
     return true;
 }
-

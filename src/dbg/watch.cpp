@@ -1,4 +1,6 @@
 #include "watch.h"
+#include "database_writer.h"
+#include "database_profiler.h"
 #include "console.h"
 #include "threading.h"
 #include "debugger.h"
@@ -315,15 +317,19 @@ void WatchInitIdCounter()
             idCounter = i.first + 1;
 }
 
-void WatchCacheSave(JSON root)
+void WatchCacheSave(DbJsonWriter & writer)
 {
     EXCLUSIVE_ACQUIRE(LockWatch);
-    JSON watchroot = json_array();
+    DbProfiler::TableScope profile("watch");
+    bool started = false;
+    uint64_t entries = 0;
     for(auto i : watchexpr)
     {
         if(i.second->getType() == WATCHVARTYPE::TYPE_INVALID)
             continue;
         JSON watchitem = json_object();
+        if(!watchitem)
+            break;
         json_object_set_new(watchitem, "Expression", json_string(i.second->getExpr().c_str()));
         json_object_set_new(watchitem, "Name", json_string(i.second->getName()));
         switch(i.second->getType())
@@ -366,12 +372,31 @@ void WatchCacheSave(JSON root)
         default:
             break;
         }
-        json_array_append_new(watchroot, watchitem);
-    }
-    if(json_array_size(watchroot))
-        json_object_set(root, "watch", watchroot);
 
-    json_decref(watchroot);
+        if(!started)
+        {
+            if(!writer.beginMember("watch") || !writer.beginArray())
+            {
+                json_decref(watchitem);
+                break;
+            }
+            started = true;
+        }
+        else
+        {
+            writer.separator();
+        }
+        writer.value(watchitem);
+        json_decref(watchitem);
+        entries++;
+        if(!writer.ok())
+            break;
+    }
+    if(started)
+    {
+        writer.endArray();
+        profile.entries(entries);
+    }
 }
 
 void WatchCacheLoad(JSON root)

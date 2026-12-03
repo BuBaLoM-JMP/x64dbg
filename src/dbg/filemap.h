@@ -198,7 +198,9 @@ private:
 
 struct BufferedWriter
 {
-    explicit BufferedWriter(HANDLE hFile, size_t size = 65536)
+    // The database can be hundreds of megabytes; a 1 MiB buffer keeps the write
+    // syscall count low without measurably affecting small databases.
+    explicit BufferedWriter(HANDLE hFile, size_t size = 1u << 20)
         : hFile(hFile),
           mBuffer(new char[size]),
           mSize(size),

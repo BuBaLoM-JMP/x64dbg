@@ -1,4 +1,5 @@
 #include "encodemap.h"
+#include "database_writer.h"
 #include <unordered_map>
 #include "addrinfo.h"
 #include "database_cb_batcher.h"
@@ -352,9 +353,9 @@ void EncodeMapDelRange(duint Start, duint End)
     EncodeMapSetType(Start, End - Start + 1, enc_unknown);
 }
 
-void EncodeMapCacheSave(JSON Root)
+void EncodeMapCacheSave(DbJsonWriter & writer)
 {
-    encmaps.CacheSave(Root);
+    encmaps.CacheSave(writer);
 }
 
 void EncodeMapCacheLoad(JSON Root)

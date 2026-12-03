@@ -74,148 +74,148 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
     dprintf(QT_TRANSLATE_NOOP("DBG", "Saving database to %s "), file);
     DWORD ticks = GetTickCount();
     DbProfiler::Session dbProfile("save", file);
-    JSON root = json_object();
 
-    // Save only command line
-    if(saveType == DbLoadSaveType::CommandLine || saveType == DbLoadSaveType::All)
-    {
-        DbProfiler::Zone zone("save.cmdline");
-        CmdLineCacheSave(root, cmdlinepath);
-    }
-
-    if(saveType == DbLoadSaveType::DebugData || saveType == DbLoadSaveType::All)
-    {
-        AddressColorCacheSave(root);
-        CommentCacheSave(root);
-        LabelCacheSave(root);
-        BookmarkCacheSave(root);
-        FunctionCacheSave(root);
-        ArgumentCacheSave(root);
-        LoopCacheSave(root);
-        XrefCacheSave(root);
-        EncodeMapCacheSave(root);
-        {
-            DbProfiler::TableScope profile("tracerecord");
-            TraceRecord.saveToDb(root);
-            profile.entries(json_object_size(json_object_get(root, "tracerecord")));
-        }
-        {
-            DbProfiler::TableScope profile("breakpoints");
-            BpCacheSave(root);
-            profile.entries(json_array_size(json_object_get(root, "breakpoints")));
-        }
-        ModCacheSave(root);
-        WatchCacheSave(root);
-
-        //save notes
-        char* text = nullptr;
-        GuiGetDebuggeeNotes(&text);
-        if(text)
-        {
-            json_object_set_new(root, "notes", json_string(text));
-            BridgeFree(text);
-        }
-
-        //save initialization script
-        const char* initscript = dbggetdebuggeeinitscript();
-        if(initscript[0] != 0)
-        {
-            json_object_set_new(root, "initscript", json_string(initscript));
-        }
-
-        //plugin data
-        PLUG_CB_LOADSAVEDB pluginSaveDb;
-        // Some plugins may wish to change this value so that all plugins after their plugin will save data into plugin-supplied storage instead of the system's.
-        // We back up this value so that the debugger is not fooled by such plugins.
-        JSON pluginRoot = json_object();
-        pluginSaveDb.root = pluginRoot;
-        switch(saveType)
-        {
-        case DbLoadSaveType::DebugData:
-            pluginSaveDb.loadSaveType = PLUG_DB_LOADSAVE_DATA;
-            break;
-        case DbLoadSaveType::All:
-            pluginSaveDb.loadSaveType = PLUG_DB_LOADSAVE_ALL;
-            break;
-        default:
-            pluginSaveDb.loadSaveType = 0;
-            break;
-        }
-        {
-            DbProfiler::Zone zone("save.plugins");
-            plugincbcall(CBTYPE::CB_SAVEDB, &pluginSaveDb);
-        }
-        if(json_object_size(pluginRoot))
-            json_object_set(root, "plugins", pluginRoot);
-        json_decref(pluginRoot);
-
-        //store the file hash only if other data is saved in the database
-        if(dbhash != 0 && json_object_size(root))
-        {
-            json_object_set_new(root, "hashAlgorithm", json_string("murmurhash"));
-            json_object_set_new(root, "hash", json_hex(dbhash));
-        }
-    }
-
-    // Compression is decided once: a compressed database is dumped in compact form
-    // (cheaper to serialize and to compress), an uncompressed one stays indented so
-    // it can still be inspected/diffed by hand.
+    // Compression is decided once, before anything is written.
     const bool useCompression = !disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false);
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
-    if(!dbfile)
+
+    // What has to be written is not known before serializing (some tables only
+    // write themselves when they are non-empty), so the document is streamed into
+    // the file and removed again when nothing was added - exactly like the old
+    // "empty root -> no database" behaviour.
+    bool dumpSuccess = false;
     {
-        DbProfiler::Zone zone("save.backup");
-        CopyFileW(wdbpath.c_str(), (wdbpath + L".bak").c_str(), FALSE); //make a backup
-    }
-    if(json_object_size(root))
-    {
-        auto dumpSuccess = false;
+        DbProfiler::Zone zone("save.dump");
+        if(!dbfile)
         {
-            DbProfiler::Zone zone("save.dump");
-            auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-            if(hFile != INVALID_HANDLE_VALUE)
+            DbProfiler::Zone backupZone("save.backup");
+            CopyFileW(wdbpath.c_str(), (wdbpath + L".bak").c_str(), FALSE); //make a backup
+        }
+
+        auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if(hFile != INVALID_HANDLE_VALUE)
+        {
+            BufferedWriter bufWriter(hFile);
+            DbJsonWriter writer(bufWriter);
+            writer.beginObject();
+
+            // Command line
+            if(saveType == DbLoadSaveType::CommandLine || saveType == DbLoadSaveType::All)
             {
-                BufferedWriter bufWriter(hFile);
-                const size_t dumpFlags = useCompression ? JSON_COMPACT : JSON_INDENT(1);
-                dumpSuccess = !json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
+                DbProfiler::Zone cmdlineZone("save.cmdline");
+                CmdLineCacheSave(writer, cmdlinepath);
+            }
+
+            if(saveType == DbLoadSaveType::DebugData || saveType == DbLoadSaveType::All)
+            {
+                AddressColorCacheSave(writer);
+                CommentCacheSave(writer);
+                LabelCacheSave(writer);
+                BookmarkCacheSave(writer);
+                FunctionCacheSave(writer);
+                ArgumentCacheSave(writer);
+                LoopCacheSave(writer);
+                XrefCacheSave(writer);
+                EncodeMapCacheSave(writer);
+                TraceRecord.saveToDb(writer);
+                BpCacheSave(writer);
+                ModCacheSave(writer);
+                WatchCacheSave(writer);
+
+                //save notes
+                char* text = nullptr;
+                GuiGetDebuggeeNotes(&text);
+                if(text)
                 {
-                    DbProfiler::add("json.bytes", size);
-                    return ((BufferedWriter*)data)->Write(buffer, size) ? 0 : -1;
-                }, &bufWriter, dumpFlags);
-            }
-        }
+                    if(writer.beginMember("notes"))
+                        writer.value(text);
+                    BridgeFree(text);
+                }
 
-        if(!dumpSuccess)
-        {
-            String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
-            dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to write database file !(GetLastError() = %s)\n"), error.c_str());
-            json_decref(root);
-            return;
-        }
+                //save initialization script
+                const char* initscript = dbggetdebuggeeinitscript();
+                if(initscript[0] != 0)
+                {
+                    if(writer.beginMember("initscript"))
+                        writer.value(initscript);
+                }
 
-        if(useCompression)
-        {
-            {
-                DbProfiler::Zone zone("save.compress");
-                DbProfiler::meta("json.size", dbFileSize(wdbpath));
-                Lz4FileMemory::CompressFileW(wdbpath.c_str());
+                //plugin data
+                PLUG_CB_LOADSAVEDB pluginSaveDb;
+                // Some plugins may wish to change this value so that all plugins after their plugin will save data into plugin-supplied storage instead of the system's.
+                // We back up this value so that the debugger is not fooled by such plugins.
+                JSON pluginRoot = json_object();
+                pluginSaveDb.root = pluginRoot;
+                switch(saveType)
+                {
+                case DbLoadSaveType::DebugData:
+                    pluginSaveDb.loadSaveType = PLUG_DB_LOADSAVE_DATA;
+                    break;
+                case DbLoadSaveType::All:
+                    pluginSaveDb.loadSaveType = PLUG_DB_LOADSAVE_ALL;
+                    break;
+                default:
+                    pluginSaveDb.loadSaveType = 0;
+                    break;
+                }
+                {
+                    DbProfiler::Zone pluginsZone("save.plugins");
+                    plugincbcall(CBTYPE::CB_SAVEDB, &pluginSaveDb);
+                }
+                if(json_object_size(pluginRoot) && writer.beginMember("plugins"))
+                    writer.value(pluginRoot);
+                json_decref(pluginRoot);
+
+                //store the file hash only if other data is saved in the database
+                if(dbhash != 0 && writer.memberCount())
+                {
+                    if(writer.beginMember("hashAlgorithm"))
+                        writer.value("murmurhash");
+                    if(writer.beginMember("hash"))
+                    {
+                        JSON hex = json_hex(dbhash);
+                        writer.value(hex);
+                        json_decref(hex);
+                    }
+                }
             }
-            DbProfiler::meta("dd64.size", dbFileSize(wdbpath));
-        }
-        else
-        {
-            DbProfiler::meta("dd64.size", dbFileSize(wdbpath));
-            DbProfiler::meta("compression.disabled", 1);
+
+            writer.endObject();
+            DbProfiler::add("json.bytes", writer.bytesWritten());
+            DbProfiler::meta("json.members", writer.memberCount());
+            dumpSuccess = writer.ok();
         }
     }
-    else //remove database when nothing is in there
+
+    if(!dumpSuccess)
+    {
+        String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to write database file !(GetLastError() = %s)\n"), error.c_str());
+        return;
+    }
+
+    // Nothing but "{}" was written: there is no database to keep.
+    if(dbFileSize(wdbpath) <= 2)
     {
         DeleteFileW(wdbpath.c_str());
         DeleteFileW(StringUtils::Utf8ToUtf16(cmdlinepath).c_str());
     }
+    else if(useCompression)
+    {
+        {
+            DbProfiler::Zone zone("save.compress");
+            DbProfiler::meta("json.size", dbFileSize(wdbpath));
+            Lz4FileMemory::CompressFileW(wdbpath.c_str());
+        }
+        DbProfiler::meta("dd64.size", dbFileSize(wdbpath));
+    }
+    else
+    {
+        DbProfiler::meta("dd64.size", dbFileSize(wdbpath));
+        DbProfiler::meta("compression.disabled", 1);
+    }
 
     dprintf(QT_TRANSLATE_NOOP("DBG", "%ums\n"), GetTickCount() - ticks);
-    json_decref(root); //free root
 }
 
 void DbLoad(DbLoadSaveType loadType, const char* dbfile)
@@ -309,25 +309,44 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
         return;
     }
 
-    // Deserialize JSON and validate
+    // Deserialize JSON and validate.
+    //
+    // The two largest tables (functions and xrefs) are *not* parsed here: they are
+    // kept in the document buffer and streamed chunk by chunk after the small
+    // tables are loaded, so the tree of a multi-million-record table never exists
+    // as a whole. That tree was both the peak memory (gigabytes for a database of
+    // ~3 million xrefs) and a multi-second cost to build and to free.
+    static const char* const streamedTables[] = { "functions", "autofunctions", "xrefs" };
     JSON root;
+    JsonParallel::Document document;
+    bool streamed = false;
     {
         DbProfiler::Zone zone("load.parse");
-        JsonParallel::Stats jsonStats;
-        root = JsonParallel::load(dbData.data(), dbData.size(), &jsonStats);
+        root = document.parse(dbData.data(), dbData.size(), streamedTables, _countof(streamedTables));
         if(root)
         {
-            // Parallel path: the biggest top-level arrays were parsed by several threads.
-            DbProfiler::add("json.chunks", jsonStats.chunks);
-            DbProfiler::meta("json.threads", jsonStats.threads);
-            DbProfiler::meta("json.parallelBytes", jsonStats.parallelBytes);
-            DbProfiler::meta("json.serialBytes", jsonStats.serialBytes);
+            streamed = true;
+            DbProfiler::meta("json.streamed", 1);
         }
         else
         {
-            // Fall back to the plain single-threaded parse.
-            DbProfiler::meta("json.parallel", 0);
-            root = json_loadb(dbData.data(), dbData.size(), 0, 0);
+            // Fall back to the whole-document parse (also covers documents that do
+            // not have the expected shape).
+            DbProfiler::meta("json.streamed", 0);
+            JsonParallel::Stats jsonStats;
+            root = JsonParallel::load(dbData.data(), dbData.size(), &jsonStats);
+            if(!root)
+            {
+                DbProfiler::meta("json.parallel", 0);
+                root = json_loadb(dbData.data(), dbData.size(), 0, 0);
+            }
+            else
+            {
+                DbProfiler::add("json.chunks", jsonStats.chunks);
+                DbProfiler::meta("json.threads", jsonStats.threads);
+                DbProfiler::meta("json.parallelBytes", jsonStats.parallelBytes);
+                DbProfiler::meta("json.serialBytes", jsonStats.serialBytes);
+            }
         }
     }
 
@@ -335,6 +354,14 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "\nInvalid database file (JSON)!"));
         return;
+    }
+
+    // The document buffer must stay alive while the streamed tables are consumed;
+    // in the fallback path nothing references it any more.
+    if(!streamed)
+    {
+        dbData.clear();
+        dbData.shrink_to_fit();
     }
 
     // Load only command line
@@ -357,10 +384,12 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
         CommentCacheLoad(root);
         LabelCacheLoad(root);
         BookmarkCacheLoad(root);
-        FunctionCacheLoad(root);
+        if(!streamed)
+            FunctionCacheLoad(root); // the streaming path loads it below
         ArgumentCacheLoad(root);
         LoopCacheLoad(root);
-        XrefCacheLoad(root);
+        if(!streamed)
+            XrefCacheLoad(root); // the streaming path loads it below
         EncodeMapCacheLoad(root);
         {
             DbProfiler::TableScope profile("tracerecord");
@@ -404,10 +433,54 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
             DbProfiler::Zone zone("load.plugins");
             plugincbcall(CB_LOADDB, &pluginLoadDb);
         }
+
+        // The two big tables: parsed and deserialized chunk by chunk, so only a few
+        // chunks are alive at any time.
+        if(streamed)
+        {
+            JsonParallel::Stats jsonStats;
+            {
+                DbProfiler::Zone zone("load.stream.functions");
+                DbCallbackBatcher batcher(true);
+                const bool ok = document.forEachChunk("autofunctions", [](JSON jsonValues)
+                {
+                    FunctionCacheLoadArray(jsonValues);
+                    return true;
+                }, &jsonStats)
+                                && document.forEachChunk("functions", [](JSON jsonValues)
+                {
+                    FunctionCacheLoadArray(jsonValues);
+                    return true;
+                }, &jsonStats);
+                if(!ok)
+                    dputs(QT_TRANSLATE_NOOP("DBG", "\nFailed to load the function table!"));
+            }
+            {
+                DbProfiler::Zone zone("load.stream.xrefs");
+                DbCallbackBatcher batcher(true);
+                const bool ok = document.forEachChunk("xrefs", [](JSON jsonValues)
+                {
+                    XrefCacheLoadArray(jsonValues);
+                    return true;
+                }, &jsonStats);
+                if(!ok)
+                    dputs(QT_TRANSLATE_NOOP("DBG", "\nFailed to load the cross-reference table!"));
+            }
+            DbProfiler::add("json.chunks", jsonStats.chunks);
+            DbProfiler::meta("json.threads", jsonStats.threads);
+            DbProfiler::meta("json.parallelBytes", jsonStats.parallelBytes);
+        }
     }
 
-    // Free root
-    json_decref(root);
+    // Free root (for the small tables; the streamed ones were already released).
+    {
+        DbProfiler::Zone zone("load.freeJson");
+        json_decref(root);
+    }
+
+    // The document buffer is no longer needed.
+    dbData.clear();
+    dbData.shrink_to_fit();
 
     if(loadType != DbLoadSaveType::CommandLine)
         dprintf(QT_TRANSLATE_NOOP("DBG", "%ums\n"), GetTickCount() - ticks);

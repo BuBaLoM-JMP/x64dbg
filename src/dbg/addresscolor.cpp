@@ -1,4 +1,5 @@
 #include "addresscolor.h"
+#include "database_writer.h"
 #include "database_cb_batcher.h"
 
 struct AddressColorSerializer : RangeInfoSerializer<ADDRESSCOLORINFO>
@@ -88,9 +89,9 @@ void AddressColorDelRange(duint Start, duint End, bool Manual)
     });
 }
 
-void AddressColorCacheSave(JSON Root)
+void AddressColorCacheSave(DbJsonWriter & writer)
 {
-    addressColors.CacheSave(Root);
+    addressColors.CacheSave(writer);
 }
 
 void AddressColorCacheLoad(JSON Root)
