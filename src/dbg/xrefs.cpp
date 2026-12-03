@@ -56,6 +56,11 @@ struct Xrefs : AddrInfoHashMap<LockCrossReferences, XREFSINFO, XrefSerializer>
         return "xrefs";
     }
 
+    bool supportsDbOperations() const override // Xrefs don't have database notifications
+    {
+        return false;
+    }
+
 protected:
     bool populateDbOperation(DbOperation & op, const XREFSINFO & value) const override // Xrefs don't have database notifications
     {
