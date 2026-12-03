@@ -8,6 +8,10 @@
 #include "memory.h"
 #include "jansson/jansson_x64dbg.h"
 #include "database_cb_batcher.h"
+#include "database_profiler.h"
+
+#include <string>
+#include <unordered_map>
 
 template<class TValue>
 class JSONWrapper
@@ -228,11 +232,13 @@ public:
 
     void Clear(bool terminating)
     {
+        DbProfiler::TableScope profile(jsonKey());
         TMap empty;
         {
             EXCLUSIVE_ACQUIRE(TLock);
             std::swap(mMap, empty);
         }
+        profile.entries(empty.size());
 
         // Do not report termination clear or inactive callback as a DbOperation
         if(terminating || !DbCallbackBatcher::IsActive())
@@ -252,17 +258,21 @@ public:
 
     void CacheSave(JSON root) const
     {
+        DbProfiler::TableScope profile(jsonKey());
         SHARED_ACQUIRE(TLock);
         auto jsonValues = json_array();
         TSerializer serializer;
+        uint64_t index = 0;
         for(const auto & itr : mMap)
         {
+            DbProfiler::EntryScope entryProfile(jsonKey(), index++);
             auto jsonValue = json_object();
             serializer.SetJson(jsonValue);
             if(serializer.Save(itr.second))
                 json_array_append(jsonValues, jsonValue);
             json_decref(jsonValue);
         }
+        profile.entries(json_array_size(jsonValues));
         if(json_array_size(jsonValues))
             json_object_set(root, jsonKey(), jsonValues);
         json_decref(jsonValues);
@@ -270,15 +280,18 @@ public:
 
     void CacheLoad(JSON root, const char* keyprefix = nullptr)
     {
+        DbProfiler::TableScope profile(jsonKey());
         auto jsonValues = json_object_get(root, keyprefix ? (keyprefix + String(jsonKey())).c_str() : jsonKey());
         if(!jsonValues)
             return;
+        profile.entries(json_array_size(jsonValues));
         auto active = DbCallbackBatcher::IsActive(true);
         size_t i;
         JSON jsonValue;
         TSerializer deserializer;
         json_array_foreach(jsonValues, i, jsonValue)
         {
+            DbProfiler::EntryScope entryProfile(jsonKey(), i);
             deserializer.SetJson(jsonValue);
             TValue value;
             if(deserializer.Load(value))
@@ -506,7 +519,7 @@ struct AddrInfoSerializer : JSONWrapper<TValue>
 
     bool Save(const TValue & value) override
     {
-        this->setString("module", value.mod());
+        this->setString("module", moduleName(value.modhash));
         this->setHex("address", value.addr);
         this->setBool("manual", value.manual);
         return true;
@@ -519,9 +532,32 @@ struct AddrInfoSerializer : JSONWrapper<TValue>
         std::string mod;
         if(!this->getString("module", mod))
             return false;
-        value.modhash = ModHashFromName(mod.c_str());
+        value.modhash = moduleHash(mod);
         return this->getHex("address", value.addr);
     }
+
+private:
+    // Resolving a module name/hash per entry takes the module lock and copies or
+    // hashes a string. Large tables (xrefs: hundreds of thousands of entries) only
+    // reference a handful of modules, so resolve each one once per save/load pass.
+    const std::string & moduleName(duint modhash)
+    {
+        auto found = mModuleNames.find(modhash);
+        if(found != mModuleNames.end())
+            return found->second;
+        return mModuleNames.emplace(modhash, ModNameFromHash(modhash)).first->second;
+    }
+
+    duint moduleHash(const std::string & name)
+    {
+        auto found = mModuleHashes.find(name);
+        if(found != mModuleHashes.end())
+            return found->second;
+        return mModuleHashes.emplace(name, ModHashFromName(name.c_str())).first->second;
+    }
+
+    std::unordered_map<duint, std::string> mModuleNames;
+    std::unordered_map<std::string, duint> mModuleHashes;
 };
 
 template<SectionLock TLock, class TValue, class TSerializer>
