@@ -106,6 +106,11 @@ public:
     duint getSelectionEnd() const;
     bool isSelected(duint rva) const;
 
+    // Memory region selection (Alt+Left click): the first click sets the start of the
+    // region, the second click sets the end and creates a numbered memory region.
+    bool isRegionSelectionActive() const;
+    void cancelRegionSelection();
+
     virtual void getColumnRichText(duint column, duint rva, RichTextPainter::List & richText) const;
 
     static size_t getSizeOf(DataSize size);
@@ -173,6 +178,20 @@ private:
     };
 
     SelectionData mSelection;
+
+    struct RegionSelectionData
+    {
+        bool active = false;
+        duint anchorRva = 0;
+        duint currentRva = 0;
+    };
+
+    RegionSelectionData mRegionSelection;
+
+    void startRegionSelection(duint anchorRva, duint currentRva);
+    void updateRegionSelection(duint currentRva);
+    void finishRegionSelection();
+    bool getItemRvaRange(int x, int y, duint & startRva, duint & endRva) const;
 
     GuiState mGuiState;
     QChar mNonprintReplace;

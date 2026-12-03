@@ -56,6 +56,11 @@ public:
     bool isSelected(QList<Instruction_t>* buffer, int index) const;
     duint getSelectedVa() const;
 
+    // Memory region selection (Alt+Left click): the first click sets the start of the
+    // region, the second click sets the end and creates a numbered memory region.
+    bool isRegionSelectionActive() const;
+    void cancelRegionSelection();
+
     // Update/Reload/Refresh/Repaint
     void prepareData() override;
     void reloadData() override;
@@ -143,6 +148,23 @@ private:
         duint fromIndex = 0;
         duint toIndex = 0;
     } mSelection;
+
+    struct RegionSelectionData
+    {
+        bool active = false;
+        duint anchorVa = 0;
+        duint currentVa = 0;
+    };
+
+    RegionSelectionData mRegionSelection;
+
+    void startRegionSelection(duint anchorVa, duint currentVa);
+    void updateRegionSelection(duint currentVa);
+    void finishRegionSelection();
+    //Returns the VA range of the instruction under the given position.
+    bool getInstructionVaRange(int x, int y, duint & startVa, duint & endVa) const;
+    //Returns the VA range of the instruction of the given row, or false if there is none.
+    bool getRowInstructionVaRange(duint rowOffset, duint & startVa, duint & endVa) const;
 
     Architecture* mArchitecture = nullptr;
     bool mIsLastInstDisplayed;

@@ -7,6 +7,7 @@
 #include <Disassembler/QZydis.h>
 #include <Memory/MemoryPage.h>
 #include <Gui/DisassemblyPopup.h>
+#include "MemoryRegionManager.h"
 
 Disassembly::Disassembly(Architecture* architecture, bool isMain, QWidget* parent)
     : AbstractTableView(parent),
@@ -61,6 +62,8 @@ Disassembly::Disassembly(Architecture* architecture, bool isMain, QWidget* paren
     connect(this, SIGNAL(selectionChanged(duint)), this, SLOT(selectionChangedSlot(duint)));
     connect(Config(), SIGNAL(tokenizerConfigUpdated()), this, SLOT(tokenizerConfigUpdatedSlot()));
     connect(Config(), SIGNAL(guiOptionsUpdated()), this, SLOT(updateConfigSlot()));
+    //Repaint the highlight of the saved memory regions when the region list changes.
+    connect(MemoryRegionManager::instance(), SIGNAL(changed()), this, SLOT(updateViewport()));
 
     Initialize();
 }
@@ -282,6 +285,38 @@ QString Disassembly::paintContent(QPainter* painter, duint row, duint col, int x
                               backgroundColor.alpha()
                           );
     }
+
+    //Keep saved memory regions visible in the disassembly. The active region uses a
+    //separate tint so that the user can see its live endpoints before confirming.
+    const auto & currentInstruction = mInstBuffer.at(rowOffset);
+    const duint instrEndVa = va + (currentInstruction.length > 0 ? duint(currentInstruction.length) : 1) - 1;
+    QColor regionColor;
+    bool showRegion = false;
+    if(mRegionSelection.active)
+    {
+        const duint pendingStart = std::min(mRegionSelection.anchorVa, mRegionSelection.currentVa);
+        const duint pendingEnd = std::max(mRegionSelection.anchorVa, mRegionSelection.currentVa);
+        if(va <= pendingEnd && instrEndVa >= pendingStart)
+        {
+            regionColor = QColor(255, 180, 0, 115);
+            showRegion = true;
+        }
+    }
+    if(!showRegion && MemoryRegionManager::instance()->findIntersecting(va, instrEndVa))
+    {
+        regionColor = QColor(0, 170, 255, 72);
+        showRegion = true;
+    }
+    if(showRegion)
+    {
+        backgroundColor = QColor(
+                              (backgroundColor.red()   * (255 - regionColor.alpha()) + regionColor.red()   * regionColor.alpha()) / 255,
+                              (backgroundColor.green() * (255 - regionColor.alpha()) + regionColor.green() * regionColor.alpha()) / 255,
+                              (backgroundColor.blue()  * (255 - regionColor.alpha()) + regionColor.blue()  * regionColor.alpha()) / 255,
+                              backgroundColor.alpha()
+                          );
+    }
+
     painter->fillRect(QRect(x, y, w, h), QBrush(backgroundColor));
 
     switch(col)
@@ -698,6 +733,19 @@ void Disassembly::mouseMoveEvent(QMouseEvent* event)
 
     int y = event->y();
 
+    //While a memory region is being selected, follow the mouse to show the pending range.
+    if(mRegionSelection.active)
+    {
+        duint startVa = 0;
+        duint endVa = 0;
+        if(getInstructionVaRange(event->x(), y, startVa, endVa))
+            updateRegionSelection(endVa);
+        else if(y > this->height())
+            verticalScrollBar()->triggerAction(QAbstractSlider::SliderSingleStepAdd);
+        else if(transY(y) < 0)
+            verticalScrollBar()->triggerAction(QAbstractSlider::SliderSingleStepSub);
+    }
+
     if(mGuiState == Disassembly::MultiRowsSelectionState)
     {
         //qDebug() << "State = MultiRowsSelectionState";
@@ -788,6 +836,26 @@ duint Disassembly::getAddressForPosition(int mousex, int mousey)
 void Disassembly::mousePressEvent(QMouseEvent* event)
 {
     bool accept = false;
+
+    //Alt+Left click creates a memory region: the first click sets the start of the
+    //region, the second click sets the end of the region.
+    if(DbgIsDebugging() && (event->buttons() & Qt::LeftButton) != 0 && (event->modifiers() & Qt::AltModifier) != 0)
+    {
+        duint startVa = 0;
+        duint endVa = 0;
+        if(getInstructionVaRange(event->x(), event->y(), startVa, endVa))
+        {
+            if(!mRegionSelection.active)
+                startRegionSelection(startVa, endVa);
+            else
+            {
+                updateRegionSelection(endVa);
+                finishRegionSelection();
+            }
+        }
+        event->accept();
+        return;
+    }
 
     if(mHighlightingMode || mPermanentHighlightingMode)
     {
@@ -924,6 +992,13 @@ void Disassembly::wheelEvent(QWheelEvent* event)
 void Disassembly::keyPressEvent(QKeyEvent* event)
 {
     int key = event->key();
+
+    if(key == Qt::Key_Escape && mRegionSelection.active)
+    {
+        cancelRegionSelection();
+        Bridge::getBridge()->addMsgToStatusBar(tr("Memory region selection cancelled."));
+        return;
+    }
 
     if(event->modifiers() == (Qt::ControlModifier | Qt::AltModifier))
     {
@@ -1719,6 +1794,97 @@ duint Disassembly::getSelectedVa() const
     return rvaToVa(getInitialSelection());
 }
 
+bool Disassembly::isRegionSelectionActive() const
+{
+    return mRegionSelection.active;
+}
+
+bool Disassembly::getRowInstructionVaRange(duint rowOffset, duint & startVa, duint & endVa) const
+{
+    if(int(rowOffset) < 0 || int(rowOffset) >= mInstBuffer.size())
+        return false;
+    const auto & instruction = mInstBuffer.at(int(rowOffset));
+    if(instruction.rva >= mMemPage->getSize())
+        return false;
+    startVa = rvaToVa(instruction.rva);
+    const duint length = instruction.length > 0 ? duint(instruction.length) : 1;
+    endVa = startVa + length - 1;
+    return true;
+}
+
+bool Disassembly::getInstructionVaRange(int x, int y, duint & startVa, duint & endVa) const
+{
+    if(!mMemPage->getSize() || y <= getHeaderHeight() || y > height())
+        return false;
+    auto rowOffset = getIndexOffsetFromY(transY(y));
+    if(rowOffset < 0)
+        return false;
+    return getRowInstructionVaRange(duint(rowOffset), startVa, endVa);
+}
+
+void Disassembly::startRegionSelection(duint anchorVa, duint currentVa)
+{
+    mRegionSelection.active = true;
+    mRegionSelection.anchorVa = anchorVa;
+    mRegionSelection.currentVa = currentVa;
+
+    //Keep the selection visible while the region is being selected.
+    setSingleSelection(anchorVa - mMemPage->getBase());
+    expandSelectionUpTo(currentVa - mMemPage->getBase());
+    emit selectionExpanded();
+
+    setFocus();
+    Bridge::getBridge()->addMsgToStatusBar(tr("Region start: %1. Hold Alt and click the left button to set the end of the region, Esc cancels.")
+                                           .arg(ToPtrString(anchorVa)));
+    updateViewport();
+}
+
+void Disassembly::updateRegionSelection(duint currentVa)
+{
+    if(!mRegionSelection.active || mRegionSelection.currentVa == currentVa)
+        return;
+    mRegionSelection.currentVa = currentVa;
+    updateViewport();
+}
+
+void Disassembly::cancelRegionSelection()
+{
+    if(!mRegionSelection.active)
+        return;
+    mRegionSelection.active = false;
+    mRegionSelection.anchorVa = 0;
+    mRegionSelection.currentVa = 0;
+    updateViewport();
+}
+
+void Disassembly::finishRegionSelection()
+{
+    if(!mRegionSelection.active)
+        return;
+
+    const duint anchorVa = mRegionSelection.anchorVa;
+    const duint currentVa = mRegionSelection.currentVa;
+    mRegionSelection.active = false;
+    mRegionSelection.anchorVa = 0;
+    mRegionSelection.currentVa = 0;
+
+    const duint startVa = std::min(anchorVa, currentVa);
+    const duint endVa = std::max(anchorVa, currentVa);
+    const int number = MemoryRegionManager::instance()->add(startVa, endVa);
+
+    //Show the created region as the current selection.
+    if(mMemPage->inRange(startVa) && mMemPage->inRange(endVa))
+    {
+        setSingleSelection(startVa - mMemPage->getBase());
+        expandSelectionUpTo(endVa - mMemPage->getBase());
+        emit selectionExpanded();
+    }
+    updateViewport();
+
+    Bridge::getBridge()->addMsgToStatusBar(tr("Region #%1 created: %2 - %3 (%4 byte(s)). Use View -> Memory regions to comment on it or save it.")
+                                           .arg(QString::number(number), ToPtrString(startVa), ToPtrString(endVa), QString::number(endVa - startVa + 1)));
+}
+
 /************************************************************************************
                          Update/Reload/Refresh/Repaint
 ************************************************************************************/
@@ -2066,6 +2232,11 @@ void Disassembly::gotoAddress(duint addr)
 
 void Disassembly::disassembleAt(duint va, bool history, duint newTableOffset)
 {
+    //A pending memory region selection belongs to the page that was displayed when it
+    //was started, so navigating away cancels it.
+    if(mRegionSelection.active && history)
+        cancelRegionSelection();
+
     duint size = 0;
     auto base = DbgMemFindBaseAddr(va, &size);
 
@@ -2202,6 +2373,7 @@ void Disassembly::disassembleAtSlot(duint va, duint cip)
 
 void Disassembly::disassembleClear()
 {
+    cancelRegionSelection();
     mHighlightingMode = false;
     mHighlightToken = ZydisTokenizer::SingleToken();
     historyClear();
