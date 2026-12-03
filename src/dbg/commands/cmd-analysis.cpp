@@ -170,6 +170,12 @@ bool cbInstrAnalyseadv(int argc, char* argv[])
 
 bool cbInstrHeuranalyse(int argc, char* argv[])
 {
+    if(sizeof(void*) != sizeof(uint64_t))
+    {
+        dputs_untranslated("The heuristic analysis currently supports x86-64 modules only.");
+        return false;
+    }
+
     bool useDatabaseFunctions = false;
     bool useDataPointers = true;
     bool applyMarkers = true;
