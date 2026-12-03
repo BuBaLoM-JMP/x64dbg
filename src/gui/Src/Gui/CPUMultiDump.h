@@ -7,6 +7,7 @@
 class CPUDump;
 class WatchView;
 class StructWidget;
+class PEStructureWidget;
 class CPUDisassembly;
 class LocalVarsView;
 
@@ -39,15 +40,24 @@ public slots:
     void focusStructSlot();
     void showDisassemblyTabSlot(duint selectionStart, duint selectionEnd, duint firstAddress);
     void getDumpAttention();
+    //"PE structures" tab.
+    void showPeStructuresSlot();
+    void parseCurrentDumpAsPeSlot();
+    void parseAddressAsPeSlot(duint va);
 
 private:
     CPUDump* mCurrentCPUDump;
+    //Last dump page that was active. Unlike mCurrentCPUDump it is not cleared when a
+    //non-dump tab (Struct/PE structures/...) is shown, so the PE tab can still ask
+    //"what does the dump show right now?".
+    CPUDump* mLastDumpPage = nullptr;
     bool mInitAllDumpTabs;
     uint mMaxCPUDumpTabs;
 
     WatchView* mWatch;
     LocalVarsView* mLocalVars;
     StructWidget* mStructWidget;
+    PEStructureWidget* mPeWidget = nullptr;
     CPUDisassembly* mMainDisassembly = nullptr;
     CPUDisassembly* mExtraDisassembly = nullptr;
 

@@ -24,9 +24,12 @@ public:
 signals:
     void displayReferencesWidget();
     void showDisassemblyTab(duint selectionStart, duint selectionEnd, duint firstAddress);
+    //Request to show the memory at `va` as a parsed PE image in the "PE structures" tab.
+    void parseAsPe(duint va);
 
 public slots:
     void modifyValueSlot();
+    void parseAsPeSlot();
     void gotoExpressionSlot();
     void gotoFileOffsetSlot();
     void gotoStartSlot();
