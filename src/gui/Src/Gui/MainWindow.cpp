@@ -24,6 +24,7 @@
 #include "TabWidget.h"
 #include "CPUWidget.h"
 #include "MemoryMapView.h"
+#include "MemoryRegionWidget.h"
 #include "CallStackView.h"
 #include "SEHChainView.h"
 #include "LogView.h"
@@ -183,6 +184,13 @@ MainWindow::MainWindow(QWidget* parent)
     mMemMapView->setWindowIcon(DIcon("memory-map"));
     mMemMapView->hide();
 
+    // Memory regions view (Alt+Left click selections in the dump)
+    mMemoryRegionWidget = new MemoryRegionWidget(this);
+    mMemoryRegionWidget->setWindowTitle(tr("Memory regions"));
+    mMemoryRegionWidget->setWindowIcon(DIcon("bookmark"));
+    mMemoryRegionWidget->hide();
+    connect(mMemoryRegionWidget, SIGNAL(navigateToAddress(duint)), this, SLOT(navigateToAddress(duint)));
+
     // Callstack view
     mCallStackView = new CallStackView();
     mCallStackView->setWindowTitle(tr("Call Stack"));
@@ -244,6 +252,7 @@ MainWindow::MainWindow(QWidget* parent)
     mWidgetList.push_back(WidgetInfo(mNotesManager, "NotesTab"));
     mWidgetList.push_back(WidgetInfo(mBreakpointsView, "BreakpointsTab"));
     mWidgetList.push_back(WidgetInfo(mMemMapView, "MemoryMapTab"));
+    mWidgetList.push_back(WidgetInfo(mMemoryRegionWidget, "MemoryRegionsTab"));
     mWidgetList.push_back(WidgetInfo(mCallStackView, "CallStackTab"));
     mWidgetList.push_back(WidgetInfo(mSEHChainView, "SEHTab"));
     mWidgetList.push_back(WidgetInfo(mScriptView, "ScriptTab"));
@@ -282,6 +291,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(ui->actionCommand, SIGNAL(triggered()), this, SLOT(setFocusToCommandBar()));
     makeCommandAction(ui->actionClose, "stop");
     connect(ui->actionMemoryMap, SIGNAL(triggered()), this, SLOT(displayMemMapWidget()));
+    connect(ui->actionMemoryRegions, SIGNAL(triggered()), this, SLOT(displayMemoryRegionsWidget()));
     connect(ui->actionRun, SIGNAL(triggered()), this, SLOT(runSlot()));
     makeCommandAction(ui->actionRtr, "rtr");
     connect(ui->actionLog, SIGNAL(triggered()), this, SLOT(displayLogWidget()));
@@ -1325,6 +1335,21 @@ void MainWindow::execTocnd()
 void MainWindow::displayMemMapWidget()
 {
     showQWidgetTab(mMemMapView);
+}
+
+void MainWindow::displayMemoryRegionsWidget()
+{
+    showQWidgetTab(mMemoryRegionWidget);
+}
+
+void MainWindow::navigateToAddress(duint va)
+{
+    displayCpuWidget();
+    //Code regions are shown in the disassembly, data regions in the dump.
+    if(DbgFunctions()->MemIsCodePage(va, false))
+        DbgCmdExecDirect(QString("disasm %1").arg(ToPtrString(va)));
+    else
+        Bridge::getBridge()->dumpAt(va);
 }
 
 void MainWindow::displayVariables()

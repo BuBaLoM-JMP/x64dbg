@@ -12,6 +12,7 @@ class CommandLineEdit;
 class MHTabWidget;
 class CPUWidget;
 class MemoryMapView;
+class MemoryRegionWidget;
 class CallStackView;
 class SEHChainView;
 class LogView;
@@ -66,6 +67,8 @@ public slots:
     void execCommandSlot();
     void setFocusToCommandBar();
     void displayMemMapWidget();
+    void displayMemoryRegionsWidget();
+    void navigateToAddress(duint va);
     void displayLogWidget();
     void displayScriptWidget();
     void displayAboutWidget();
@@ -161,6 +164,7 @@ private:
     MHTabWidget* mTabWidget;
     CPUWidget* mCpuWidget;
     MemoryMapView* mMemMapView;
+    MemoryRegionWidget* mMemoryRegionWidget;
     CallStackView* mCallStackView;
     SEHChainView* mSEHChainView;
     LogView* mLogView;

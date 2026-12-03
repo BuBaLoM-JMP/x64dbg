@@ -2,6 +2,7 @@
 #include "Configuration.h"
 #include "Bridge.h"
 #include "StringUtil.h"
+#include "MemoryRegionManager.h"
 #include <QMessageBox>
 #include <QFloat16>
 #include <QDebug>
@@ -56,6 +57,8 @@ HexDump::HexDump(Architecture* architecture, QWidget* parent, MemoryPage* memPag
     connect(Bridge::getBridge(), SIGNAL(dbgStateChanged(DBGSTATE)), this, SLOT(debugStateChanged(DBGSTATE)));
     connect(this, &HexDump::selectionUpdated, this, &HexDump::updateSelectionUnderline);
     connect(this, SIGNAL(selectionUpdated()), this, SLOT(selectionChangedSlot()));
+    //Repaint the highlight of the saved memory regions when the region list changes.
+    connect(MemoryRegionManager::instance(), SIGNAL(changed()), this, SLOT(updateViewport()));
     setupCopyMenu();
 
     Initialize();
@@ -178,6 +181,11 @@ void HexDump::copySelectionSlot()
 
 void HexDump::printDumpAt(duint parVA, bool select, bool repaint, bool updateTableOffset)
 {
+    //A pending memory region selection belongs to the page that was displayed when it
+    //was started, so navigating away cancels it.
+    if(mRegionSelection.active && updateTableOffset)
+        cancelRegionSelection();
+
     duint size = 0;
     auto base = DbgMemFindBaseAddr(parVA, &size); //get memory base
     if(size == 0)
@@ -439,6 +447,19 @@ void HexDump::mouseMoveEvent(QMouseEvent* event)
     int x = event->x();
     int y = event->y();
 
+    //While a memory region is being selected, follow the mouse to show the pending range.
+    if(mRegionSelection.active)
+    {
+        duint startRva = 0;
+        duint endRva = 0;
+        if(getItemRvaRange(x, y, startRva, endRva))
+            updateRegionSelection(endRva);
+        else if(y > this->height())
+            verticalScrollBar()->triggerAction(QAbstractSlider::SliderSingleStepAdd);
+        else if(transY(y) < 0)
+            verticalScrollBar()->triggerAction(QAbstractSlider::SliderSingleStepSub);
+    }
+
     if(mGuiState == HexDump::MultiRowsSelectionState)
     {
         //qDebug() << "State = MultiRowsSelectionState";
@@ -531,6 +552,31 @@ void HexDump::mousePressEvent(QMouseEvent* event)
 
     int x = event->x();
     int y = event->y();
+
+    //Alt+Left click creates a memory region: the first click sets the start of the
+    //region, the second click sets the end of the region.
+    if((event->buttons() & Qt::LeftButton) != 0 && (event->modifiers() & Qt::AltModifier) != 0)
+    {
+        duint startRva = 0;
+        duint endRva = 0;
+        if(!mMemPage->getSize())
+        {
+            event->accept();
+            return;
+        }
+        if(getItemRvaRange(x, y, startRva, endRva))
+        {
+            if(!mRegionSelection.active)
+                startRegionSelection(startRva, endRva);
+            else
+            {
+                updateRegionSelection(endRva);
+                finishRegionSelection();
+            }
+        }
+        event->accept();
+        return;
+    }
 
     bool accept = false;
 
@@ -657,6 +703,12 @@ void HexDump::wheelEvent(QWheelEvent* event)
 void HexDump::keyPressEvent(QKeyEvent* event)
 {
     int key = event->key();
+    if(key == Qt::Key_Escape && mRegionSelection.active)
+    {
+        cancelRegionSelection();
+        Bridge::getBridge()->addMsgToStatusBar(tr("Memory region selection cancelled."));
+        return;
+    }
     auto selStart = getInitialSelection();
     dsint granularity = 1; //Size of a data word.
     dsint action = 0; //Where to scroll the scrollbar
@@ -896,6 +948,36 @@ void HexDump::printBackground(QPainter* painter, duint row, duint col, int x, in
                                   );
             }
 
+            //Keep saved memory regions visible in the dump. The active region uses a
+            //separate tint so that the user can see its live endpoints before confirming.
+            const duint itemVa = rvaToVa(itemRva);
+            QColor regionColor;
+            bool showRegion = false;
+            if(mRegionSelection.active)
+            {
+                const duint pendingStart = qMin(mRegionSelection.anchorRva, mRegionSelection.currentRva);
+                const duint pendingEnd = qMax(mRegionSelection.anchorRva, mRegionSelection.currentRva);
+                if(itemRva >= pendingStart && itemRva <= pendingEnd)
+                {
+                    regionColor = QColor(255, 180, 0, 115);
+                    showRegion = true;
+                }
+            }
+            if(!showRegion && MemoryRegionManager::instance()->findContaining(itemVa))
+            {
+                regionColor = QColor(0, 170, 255, 72);
+                showRegion = true;
+            }
+            if(showRegion)
+            {
+                backgroundColor = QColor(
+                                      (backgroundColor.red()   * (255 - regionColor.alpha()) + regionColor.red()   * regionColor.alpha()) / 255,
+                                      (backgroundColor.green() * (255 - regionColor.alpha()) + regionColor.green() * regionColor.alpha()) / 255,
+                                      (backgroundColor.blue()  * (255 - regionColor.alpha()) + regionColor.blue()  * regionColor.alpha()) / 255,
+                                      backgroundColor.alpha()
+                                  );
+            }
+
             painter->setPen(mTextColor);
             painter->fillRect(QRect(selectionX, y, selectionWidth, h), QBrush(backgroundColor));
 
@@ -958,6 +1040,118 @@ duint HexDump::getSelectionEnd() const
 bool HexDump::isSelected(duint rva) const
 {
     return rva >= mSelection.fromIndex && rva <= mSelection.toIndex;
+}
+
+bool HexDump::isRegionSelectionActive() const
+{
+    return mRegionSelection.active;
+}
+
+//Returns the RVA range of the item under the given position. Returns false if the
+//position is not over a data item.
+bool HexDump::getItemRvaRange(int x, int y, duint & startRva, duint & endRva) const
+{
+    if(mDescriptor.isEmpty() || !mMemPage->getSize())
+        return false;
+    if(y <= getHeaderHeight() || y > height())
+        return false;
+
+    auto colIndex = getColumnIndexFromX(x);
+    if(mForceColumn != -1)
+    {
+        colIndex = mForceColumn;
+        x = getColumnPosition(mForceColumn) + 1;
+    }
+
+    auto rowOffset = getIndexOffsetFromY(transY(y));
+    if(rowOffset < 0)
+        return false;
+    auto rowStartRva = getTableOffsetRva() + duint(rowOffset) * duint(getBytePerRowCount());
+
+    if(colIndex == 0) //address column: the whole row is used
+    {
+        startRva = rowStartRva;
+        endRva = rowStartRva + getBytePerRowCount() - 1;
+    }
+    else
+    {
+        if(duint(colIndex - 1) >= duint(mDescriptor.size()))
+            return false;
+        const auto & desc = mDescriptor.at(colIndex - 1);
+        if(!desc.isData)
+            return false;
+        auto itemSize = getSizeOf(desc.data.itemSize);
+        auto itemIndex = getItemIndexFromX(x);
+        startRva = rowStartRva + duint(itemIndex) * itemSize;
+        endRva = startRva + itemSize - 1;
+    }
+
+    if(startRva >= mMemPage->getSize())
+        return false;
+    if(endRva >= mMemPage->getSize())
+        endRva = mMemPage->getSize() - 1;
+    return true;
+}
+
+void HexDump::startRegionSelection(duint anchorRva, duint currentRva)
+{
+    mRegionSelection.active = true;
+    mRegionSelection.anchorRva = anchorRva;
+    mRegionSelection.currentRva = currentRva;
+
+    //Keep the selection visible while the region is being selected.
+    setSingleSelection(anchorRva);
+    expandSelectionUpTo(currentRva);
+
+    setFocus();
+    Bridge::getBridge()->addMsgToStatusBar(tr("Region start: %1. Hold Alt and click the left button to set the end of the region, Esc cancels.")
+                                           .arg(ToPtrString(rvaToVa(anchorRva))));
+    updateViewport();
+}
+
+void HexDump::updateRegionSelection(duint currentRva)
+{
+    if(!mRegionSelection.active || mRegionSelection.currentRva == currentRva)
+        return;
+    mRegionSelection.currentRva = currentRva;
+    updateViewport();
+}
+
+void HexDump::cancelRegionSelection()
+{
+    if(!mRegionSelection.active)
+        return;
+    mRegionSelection.active = false;
+    mRegionSelection.anchorRva = 0;
+    mRegionSelection.currentRva = 0;
+    updateViewport();
+}
+
+void HexDump::finishRegionSelection()
+{
+    if(!mRegionSelection.active)
+        return;
+
+    auto startRva = qMin(mRegionSelection.anchorRva, mRegionSelection.currentRva);
+    auto endRva = qMax(mRegionSelection.anchorRva, mRegionSelection.currentRva);
+    mRegionSelection.active = false;
+    mRegionSelection.anchorRva = 0;
+    mRegionSelection.currentRva = 0;
+
+    if(endRva >= mMemPage->getSize())
+        endRva = mMemPage->getSize() - 1;
+
+    const duint startVa = rvaToVa(startRva);
+    const duint endVa = rvaToVa(endRva);
+    const int number = MemoryRegionManager::instance()->add(startVa, endVa);
+
+    //Show the created region as the current selection.
+    setSingleSelection(startRva);
+    expandSelectionUpTo(endRva);
+    updateViewport();
+
+    Bridge::getBridge()->addMsgToStatusBar(tr("Region #%1 created: %2 - %3 (%4 byte(s)). Use View -> Memory regions to comment on it or save it.")
+                                           .arg(QString::number(number), ToPtrString(startVa), ToPtrString(endVa), QString::number(endVa - startVa + 1)));
 }
 
 void HexDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText) const
@@ -1747,6 +1941,7 @@ void HexDump::debugStateChanged(DBGSTATE state)
 {
     if(state == stopped)
     {
+        cancelRegionSelection();
         mMemPage->setAttributes(0, 0);
         setRowCount(0);
         reloadData();
