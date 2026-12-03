@@ -79,6 +79,7 @@
     <addaction name="actionNotes"/>
     <addaction name="actionBreakpoints"/>
     <addaction name="actionMemoryMap"/>
+    <addaction name="actionMemoryRegions"/>
     <addaction name="actionCallStack"/>
     <addaction name="actionSEHChain"/>
     <addaction name="actionScript"/>
@@ -443,6 +444,18 @@
    </property>
    <property name="statusTip">
     <string>Show the Memory Map tab.</string>
+   </property>
+  </action>
+  <action name="actionMemoryRegions">
+   <property name="icon">
+    <iconset theme="bookmark" resource="../../resource.qrc">
+     <normaloff>:/Default/icons/bookmark.png</normaloff>:/Default/icons/bookmark.png</iconset>
+   </property>
+   <property name="text">
+    <string>Memory &amp;Regions</string>
+   </property>
+   <property name="statusTip">
+    <string>Show the memory regions selected with Alt+Left click in the dump.</string>
    </property>
   </action>
   <action name="actionLog">
