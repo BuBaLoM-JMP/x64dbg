@@ -26,6 +26,11 @@ void ValidateExpressionThread::emitInstructionChanged(dsint sizeDifference, QStr
     emit instructionChanged(sizeDifference, error);
 }
 
+void ValidateExpressionThread::emitLinesChanged(QStringList errors, QStringList suggestions)
+{
+    emit linesChanged(errors, suggestions);
+}
+
 void ValidateExpressionThread::textChanged(QString text)
 {
     mExpressionMutex.lock();
