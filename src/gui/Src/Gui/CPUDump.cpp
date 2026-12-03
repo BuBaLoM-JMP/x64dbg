@@ -176,6 +176,11 @@ void CPUDump::setupContextMenu()
 
     mMenuBuilder->addAction(makeShortcutAction(DIcon("sync"), tr("&Sync with expression"), SLOT(syncWithExpressionSlot()), "ActionSync"));
     mMenuBuilder->addAction(makeShortcutAction(DIcon("memmap_alloc_memory"), tr("Allocate Memory"), SLOT(allocMemorySlot()), "ActionAllocateMemory"));
+    mMenuBuilder->addAction(makeAction(DIcon("struct"), tr("Parse as &PE structures"), SLOT(parseAsPeSlot())),
+                            [this](QMenu*)
+    {
+        return rvaToVa(getInitialSelection()) != 0;
+    });
 
     MenuBuilder* gotoMenu = new MenuBuilder(this);
     gotoMenu->addAction(makeShortcutAction(DIcon("geolocation-goto"), tr("&Expression"), SLOT(gotoExpressionSlot()), "ActionGotoExpression"));
@@ -1835,4 +1840,12 @@ void CPUDump::headerButtonReleasedSlot(duint colIndex)
     auto callback = mDescriptor[colIndex].columnSwitch;
     if(callback)
         callback();
+}
+
+void CPUDump::parseAsPeSlot()
+{
+    const duint va = rvaToVa(getInitialSelection());
+    if(!va)
+        return;
+    emit parseAsPe(va);
 }

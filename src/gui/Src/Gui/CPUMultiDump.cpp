@@ -4,6 +4,7 @@
 #include "WatchView.h"
 #include "LocalVarsView.h"
 #include "StructWidget.h"
+#include "PEStructureWidget.h"
 #include "Bridge.h"
 #include <QInputDialog>
 #include <QMessageBox>
@@ -27,6 +28,7 @@ CPUMultiDump::CPUMultiDump(CPUDisassembly* disassembly, int nbCpuDumpTabs, QWidg
         //cpuDump->loadColumnFromConfig(QString("CPUDump%1").arg(i + 1)); //TODO: needs a workaround because the columns change
         connect(cpuDump, SIGNAL(displayReferencesWidget()), this, SLOT(displayReferencesWidgetSlot()));
         connect(cpuDump, SIGNAL(showDisassemblyTab(duint, duint, duint)), this, SLOT(showDisassemblyTabSlot(duint, duint, duint)));
+        connect(cpuDump, SIGNAL(parseAsPe(duint)), this, SLOT(parseAddressAsPeSlot(duint)));
         auto nativeTitle = QString("Dump ") + QString::number(i + 1);
         this->addTabEx(cpuDump, DIcon("dump"), tr("Dump ") + QString::number(i + 1), nativeTitle);
         cpuDump->setWindowTitle(nativeTitle);
@@ -47,6 +49,16 @@ CPUMultiDump::CPUMultiDump(CPUDisassembly* disassembly, int nbCpuDumpTabs, QWidg
 
     mStructWidget = new StructWidget(this);
     this->addTabEx(mStructWidget, DIcon("struct"), tr("Struct"), "Struct");
+
+    //"PE structures" tab: parses the PE headers at the dump address / in a selected region.
+    //Adding it must not change which page of the dump panel is shown.
+    const int previousTab = currentIndex();
+    mPeWidget = new PEStructureWidget(this);
+    this->addTabEx(mPeWidget, DIcon("struct"), tr("PE structures"), "PEStructures");
+    if(currentIndex() != previousTab)
+        setCurrentIndex(previousTab);
+    connect(mPeWidget, SIGNAL(imageParsed()), this, SLOT(showPeStructuresSlot()));
+    connect(mPeWidget, SIGNAL(requestDumpAddress()), this, SLOT(parseCurrentDumpAsPeSlot()));
 
     connect(this, SIGNAL(currentChanged(int)), this, SLOT(updateCurrentTabSlot(int)));
     connect(tabBar(), SIGNAL(OnDoubleClickTabIndex(int)), this, SLOT(openChangeTabTitleDialogSlot(int)));
@@ -173,6 +185,12 @@ void CPUMultiDump::updateCurrentTabSlot(int tabIndex)
 {
     CPUDump* t = qobject_cast<CPUDump*>(widget(tabIndex));
     mCurrentCPUDump = t;
+    if(t)
+        mLastDumpPage = t;
+
+    //When the user opens the "PE structures" tab for the first time, parse what the dump shows.
+    if(mPeWidget && widget(tabIndex) == mPeWidget && mPeWidget->imageBase() == 0)
+        parseCurrentDumpAsPeSlot();
 }
 
 void CPUMultiDump::printDumpAtSlot(duint va)
@@ -289,4 +307,36 @@ void CPUMultiDump::showDisassemblyTabSlot(duint selectionStart, duint selectionE
 void CPUMultiDump::getDumpAttention()
 {
     mCurrentCPUDump->getAttention();
+}
+
+void CPUMultiDump::showPeStructuresSlot()
+{
+    if(mPeWidget)
+        setCurrentWidget(mPeWidget);
+}
+
+void CPUMultiDump::parseCurrentDumpAsPeSlot()
+{
+    if(!mPeWidget)
+        return;
+
+    //The visible page may be a non-dump one (the PE tab itself), so fall back to the
+    //last dump page and finally to the first dump tab.
+    CPUDump* dump = mCurrentCPUDump ? mCurrentCPUDump : mLastDumpPage;
+    if(!dump)
+        dump = qobject_cast<CPUDump*>(widget(GetDumpWindowIndex(1)));
+    if(!dump)
+        return;
+
+    //The dump holds an RVA internally; convert it to the address the user sees.
+    mPeWidget->parseAt(dump->rvaToVa(dump->getTableOffsetRva()));
+}
+
+void CPUMultiDump::parseAddressAsPeSlot(duint va)
+{
+    if(!mPeWidget || !va)
+        return;
+    mPeWidget->parseAt(va);
+    setCurrentWidget(mPeWidget);
+    mPeWidget->setFocus();
 }
