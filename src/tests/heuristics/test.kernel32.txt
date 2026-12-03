@@ -1,0 +1,3 @@
+init tests/heuristics.exe
+heur kernel32.dll
+testassert 1, "kernel32 heuristics analysis completed"
