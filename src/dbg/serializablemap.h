@@ -108,6 +108,13 @@ public:
 
     virtual ~SerializableTMap() = default;
 
+    // Maps that never produce database operations (for example xrefs) can skip
+    // collecting the deleted values for the batcher. Override with false.
+    virtual bool supportsDbOperations() const
+    {
+        return true;
+    }
+
     bool Add(const TValue & value)
     {
         bool added;
@@ -173,6 +180,10 @@ public:
 
     void DeleteWhere(TValuePred predicate)
     {
+        // Collecting the deleted values is only needed when they can turn into
+        // database operations; xrefs (and other non-reporting maps) skip the
+        // move/destroy of every removed value.
+        const bool collectValues = supportsDbOperations() && DbCallbackBatcher::IsActive();
         std::vector<TValue> erased;
         {
             EXCLUSIVE_ACQUIRE(TLock);
@@ -180,7 +191,8 @@ public:
             {
                 if(predicate(itr->second))
                 {
-                    erased.emplace_back(std::move(itr->second));
+                    if(collectValues)
+                        erased.emplace_back(std::move(itr->second));
 
                     itr = mMap.erase(itr);
                 }
