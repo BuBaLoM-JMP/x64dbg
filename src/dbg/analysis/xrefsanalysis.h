@@ -15,12 +15,14 @@ private:
     {
         duint addr;
         duint from;
+        duint type = 0; // XREFTYPE, resolved while decoding the instruction
     };
 
     std::vector<XREF> mXrefs;
 
     duint modbase = 0;
     duint modsize = 0;
+    duint modhash = 0;
 
     bool inModRange(duint addr) const
     {

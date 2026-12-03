@@ -81,6 +81,34 @@ bool Zydis::Disassemble(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFE
 
 bool Zydis::Disassemble(uint64_t addr, const unsigned char* data, size_t size)
 {
+    return decodeInternal(addr, data, size, true);
+}
+
+bool Zydis::Decode(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFER])
+{
+    return decodeInternal(addr, data, MAX_DISASM_BUFFER, false);
+}
+
+bool Zydis::Decode(uint64_t addr, const unsigned char* data, size_t size)
+{
+    return decodeInternal(addr, data, size, false);
+}
+
+bool Zydis::decodeInternal(uint64_t addr, const unsigned char* data, size_t size, bool format)
+{
+    // Diagnostic switch (A/B measurements only): force the historical behaviour
+    // where Decode() still runs the formatter.
+    if(!format)
+    {
+        static const bool legacyDecode = []
+        {
+            char buffer[8] = "";
+            size_t required = 0;
+            return getenv_s(&required, buffer, sizeof(buffer), "X64DBG_ANALYSIS_LEGACY_DECODE") == 0 && buffer[0] != '\0';
+        }();
+        format = legacyDecode;
+    }
+
     if(data == nullptr || size == 0)
         return false;
 
@@ -91,17 +119,22 @@ bool Zydis::Disassemble(uint64_t addr, const unsigned char* data, size_t size)
     if(!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&mDecoder, data, size, &mInstr.info, mInstr.operands)))
         return false;
 
-    // Format it to human readable representation.
-    if(!ZYAN_SUCCESS(ZydisFormatterFormatInstruction(
-                         &mFormatter,
-                         &mInstr.info,
-                         mInstr.operands,
-                         mInstr.info.operand_count,
-                         mInstrText,
-                         sizeof(mInstrText),
-                         mAddr,
-                         nullptr)))
-        return false;
+    if(format)
+    {
+        // Format it to human readable representation.
+        if(!ZYAN_SUCCESS(ZydisFormatterFormatInstruction(
+                             &mFormatter,
+                             &mInstr.info,
+                             mInstr.operands,
+                             mInstr.info.operand_count,
+                             mInstrText,
+                             sizeof(mInstrText),
+                             mAddr,
+                             nullptr)))
+            return false;
+    }
+    else
+        mInstrText[0] = '\0';
 
     for(ZyanU8 i = 0; i < mInstr.info.operand_count; ++i)
     {

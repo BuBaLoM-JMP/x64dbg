@@ -6,6 +6,11 @@
 
 bool XrefAdd(duint Address, duint From);
 duint XrefAddMulti(const XREF_EDGE* Edges, duint Count);
+// Same as XrefAddMulti, but the caller already knows the module range and the
+// xref type (one entry per edge). Used by the analysis passes, which derive the
+// type from the instruction they already decoded: this avoids a second
+// disassembly plus module/memory lookups for every reference.
+duint XrefAddMultiTyped(duint ModuleBase, duint ModuleSize, duint ModuleHash, const XREF_EDGE* Edges, const XREFTYPE* Types, duint Count);
 bool XrefGet(duint Address, XREF_INFO* List);
 duint XrefGetCount(duint Address);
 XREFTYPE XrefGetType(duint Address);

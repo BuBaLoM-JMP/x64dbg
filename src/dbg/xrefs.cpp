@@ -1,5 +1,6 @@
 #include "xrefs.h"
 #include "addrinfo.h"
+#include "analysis/analysis_profiler.h"
 #include "database_cb_batcher.h"
 
 struct XREFSINFO : AddrInfo
@@ -137,6 +138,7 @@ duint XrefAddMulti(const XREF_EDGE* Edges, duint Count)
     std::unordered_map<duint, FromInfo> fromCache;
     std::unordered_map<duint, AddressInfo> addressCache;
     duint succeeded = 0;
+    duint typeCall = 0, typeJmp = 0, typeData = 0;
 
     for(duint i = 0; i < Count; i++)
     {
@@ -166,8 +168,82 @@ duint XrefAddMulti(const XREF_EDGE* Edges, duint Count)
         info.references.emplace(xrefRecord.addr, xrefRecord);
         info.type = std::max(info.type, xrefRecord.type);
 
+        switch(xrefRecord.type)
+        {
+        case XREF_CALL:
+            typeCall++;
+            break;
+        case XREF_JMP:
+            typeJmp++;
+            break;
+        default:
+            typeData++;
+            break;
+        }
+
         succeeded++;
     }
+
+    AnalysisProfiler::add("xref_type_call", typeCall);
+    AnalysisProfiler::add("xref_type_jmp", typeJmp);
+    AnalysisProfiler::add("xref_type_data", typeData);
+
+    return succeeded;
+}
+
+duint XrefAddMultiTyped(duint ModuleBase, duint ModuleSize, duint ModuleHash, const XREF_EDGE* Edges, const XREFTYPE* Types, duint Count)
+{
+    if(!ModuleBase || !ModuleSize || !Edges || !Types)
+        return XrefAddMulti(Edges, Count);
+
+    EXCLUSIVE_ACQUIRE(LockCrossReferences);
+    auto & mapData = xrefs.GetDataUnsafe();
+    duint succeeded = 0;
+    duint typeCall = 0, typeJmp = 0, typeData = 0;
+
+    // The module hash and base are known, so the per-reference memory validity
+    // check, module lookup and module hash lookup of PrepareValue are skipped.
+    mapData.reserve(mapData.size() + size_t(Count / 4) + 16);
+
+    for(duint i = 0; i < Count; i++)
+    {
+        duint address = Edges[i].address;
+        if(address < ModuleBase || address >= ModuleBase + ModuleSize)
+            continue;
+
+        XREFSINFO preparedInfo;
+        preparedInfo.modhash = ModuleHash;
+        preparedInfo.manual = false;
+        preparedInfo.addr = address - ModuleBase;
+
+        auto insertResult = mapData.emplace(Xrefs::VaKey(address), preparedInfo);
+        auto & info = insertResult.first->second;
+
+        XREF_RECORD record;
+        record.addr = Edges[i].from - ModuleBase;
+        record.type = Types[i];
+        info.references.emplace(record.addr, record);
+        info.type = std::max(info.type, record.type);
+
+        switch(record.type)
+        {
+        case XREF_CALL:
+            typeCall++;
+            break;
+        case XREF_JMP:
+            typeJmp++;
+            break;
+        default:
+            typeData++;
+            break;
+        }
+
+        succeeded++;
+    }
+
+    AnalysisProfiler::add("xref_type_call", typeCall);
+    AnalysisProfiler::add("xref_type_jmp", typeJmp);
+    AnalysisProfiler::add("xref_type_data", typeData);
 
     return succeeded;
 }

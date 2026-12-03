@@ -27,37 +27,68 @@ ControlFlowAnalysis::ControlFlowAnalysis(duint base, duint size, bool exceptionD
 
 void ControlFlowAnalysis::Analyse()
 {
+    char moduleName[256] = "";
+    if(mBase)
+        ModNameFromAddr(mBase, moduleName, true);
+    AnalysisProfiler::Session session("ControlFlowAnalysis::Analyse", mBase, mSize, moduleName);
+
     dputs("Starting analysis...");
     auto ticks = GetTickCount();
 
-    BasicBlockStarts();
+    {
+        AnalysisProfiler::Zone zone("BasicBlockStarts");
+        BasicBlockStarts();
+    }
     dprintf("Basic block starts in %ums!\n", GetTickCount() - ticks);
     ticks = GetTickCount();
 
-    BasicBlocks();
+    {
+        AnalysisProfiler::Zone zone("BasicBlocks");
+        BasicBlocks();
+    }
     dprintf("Basic blocks in %ums!\n", GetTickCount() - ticks);
     ticks = GetTickCount();
 
-    Functions();
+    {
+        AnalysisProfiler::Zone zone("Functions");
+        Functions();
+    }
     dprintf("Functions in %ums!\n", GetTickCount() - ticks);
     ticks = GetTickCount();
 
-    FunctionRanges();
+    {
+        AnalysisProfiler::Zone zone("FunctionRanges");
+        FunctionRanges();
+    }
     dprintf("Function ranges in %ums!\n", GetTickCount() - ticks);
 
+    AnalysisProfiler::add("instructions_decoded_starts", mDecodedStarts);
+    AnalysisProfiler::add("instructions_decoded_blocks", mDecodedBlocks);
+    AnalysisProfiler::add("decode_failures", mDecodeFailures);
+    AnalysisProfiler::add("block_starts", mBlocks.size());
+    AnalysisProfiler::add("functions", mFunctions.size());
+    AnalysisProfiler::add("function_ranges", mFunctionRanges.size());
+    AnalysisProfiler::add("parents", mParentMap.size());
+
     dprintf("Analysis finished!\n");
+    session.end();
 }
 
 void ControlFlowAnalysis::SetMarkers()
 {
+    AnalysisProfiler::Session session("ControlFlowAnalysis::SetMarkers", mBase, mSize, nullptr);
     DbCallbackBatcher batcher;
 
-    FunctionDelRange(mBase, mBase + mSize - 1, false);
-    auto size = mFunctionRanges.size();
-    for(auto i = size - 1; i != -1; i--)
     {
-        const auto & range = mFunctionRanges[i];
-        FunctionAdd(range.first, range.second, false);
+        AnalysisProfiler::Zone zone("database");
+        FunctionDelRange(mBase, mBase + mSize - 1, false);
+        auto size = mFunctionRanges.size();
+        for(auto i = size - 1; i != -1; i--)
+        {
+            const auto & range = mFunctionRanges[i];
+            FunctionAdd(range.first, range.second, false);
+        }
+        AnalysisProfiler::add("functions_added", size);
     }
     /*dprintf("digraph ControlFlow {\n");
     int i = 0;
@@ -102,12 +133,45 @@ void ControlFlowAnalysis::SetMarkers()
 void ControlFlowAnalysis::BasicBlockStarts()
 {
     mBlockStarts.insert(mBase);
+    mInstrCache.assign(mSize, 0);
+    // NOTE: mBlockStarts/mFunctionStarts are deliberately not reserved: the
+    // bucket count of the unordered containers decides the iteration order, and
+    // BasicBlocks derives the "next start" from that order. Reserving changes
+    // analysis results, so the historical growth pattern is kept on purpose.
+    mBranchCache.reserve(mSize / 16);
     auto bSkipFilling = false;
     for(duint i = 0; i < mSize;)
     {
         auto addr = mBase + i;
-        if(mZydis.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+        if(mZydis.Decode(addr, translateAddr(addr), MAX_DISASM_BUFFER))
         {
+            mDecodedStarts++;
+            const auto size = mZydis.Size();
+            mInstrCache[i] = uint8_t((std::min<size_t>(size, 15) << 4));
+
+            // Classify the instruction for the basic block walk first. This must
+            // not depend on the sweep's skip-filling state: BasicBlocks analyses
+            // every instruction independently, and the first instruction that
+            // ends a filling region can itself be a branch.
+            uint8_t cacheKind = 0;
+            CachedBranch branchInfo{ 0, 0, 0 };
+            if(mZydis.IsRet())
+                cacheKind = CachedRet;
+            else if(mZydis.IsJump() || mZydis.IsLoop())
+            {
+                cacheKind = CachedJump;
+                branchInfo.dest1 = getReferenceOperand();
+                branchInfo.dest2 = mZydis.GetId() != ZYDIS_MNEMONIC_JMP ? addr + size : 0;
+                branchInfo.kind = CachedJump;
+                mBranchCache.emplace(addr, branchInfo);
+            }
+            else if(mZydis.IsCall())
+                cacheKind = CachedCall;
+            if(mZydis.IsFilling())
+                cacheKind |= CachedFilling;
+            mInstrCache[i] |= cacheKind;
+
+            // Original linear sweep side effects (unchanged order/semantics).
             if(bSkipFilling) //handle filling skip mode
             {
                 if(!mZydis.IsFilling()) //do nothing until the filling stopped
@@ -122,10 +186,8 @@ void ControlFlowAnalysis::BasicBlockStarts()
             }
             else if(mZydis.IsJump() || mZydis.IsLoop()) //branches
             {
-                auto dest1 = getReferenceOperand();
-                duint dest2 = 0;
-                if(mZydis.GetId() != ZYDIS_MNEMONIC_JMP) //conditional jump
-                    dest2 = addr + mZydis.Size();
+                auto dest1 = branchInfo.dest1;
+                duint dest2 = branchInfo.dest2;
 
                 if(!dest1 && !dest2) //TODO: better code for this (make sure absolutely no filling is inserted)
                     bSkipFilling = true;
@@ -149,15 +211,24 @@ void ControlFlowAnalysis::BasicBlockStarts()
                 if(dest1)
                     mBlockStarts.insert(dest1);
             }
-            i += mZydis.Size();
+            i += size;
         }
         else
+        {
+            mDecodeFailures++;
             i++;
+        }
     }
 }
 
 void ControlFlowAnalysis::BasicBlocks()
 {
+    // Diagnostic switch: recreate the historical behaviour (decode every
+    // instruction again) to A/B compare the decode cache.
+    const bool legacyWalk = AnalysisProfiler::environment("X64DBG_ANALYSIS_LEGACY_WALK")[0] != '\0';
+    const bool verifyWalk = AnalysisProfiler::environment("X64DBG_ANALYSIS_VERIFY_WALK")[0] != '\0';
+    mBlocks.reserve(mBlockStarts.size());
+    mParentMap.reserve(mBlockStarts.size());
     for(auto i = mBlockStarts.begin(); i != mBlockStarts.end(); ++i)
     {
         auto start = *i;
@@ -170,23 +241,72 @@ void ControlFlowAnalysis::BasicBlocks()
         for(duint addr = start, prevaddr; addr < mBase + mSize;)
         {
             prevaddr = addr;
-            if(mZydis.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+            // Consume the decode cache from BasicBlockStarts. Addresses the
+            // linear sweep never reached (e.g. a branch into a data region) are
+            // decoded on demand.
+            size_t size = 0;
+            uint8_t kind = 0;
+            if(!legacyWalk && addr >= mBase && addr - mBase < mSize)
             {
-                if(mZydis.IsRet())
+                const auto offset = size_t(addr - mBase);
+                const auto packed = mInstrCache[offset];
+                size = size_t(packed >> 4);
+                kind = uint8_t(packed & 0xF);
+            }
+            if(!size)
+            {
+                if(mZydis.Decode(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+                {
+                    mDecodedBlocks++;
+                    size = mZydis.Size();
+                    kind = mZydis.IsRet() ? CachedRet : (mZydis.IsJump() || mZydis.IsLoop()) ? CachedJump : 0;
+                    if(!legacyWalk && addr >= mBase && addr - mBase < mSize)
+                    {
+                        const auto offset = size_t(addr - mBase);
+                        mInstrCache[offset] = uint8_t((std::min<size_t>(size, 15) << 4) | (kind & 0xF));
+                    }
+                }
+            }
+            if(size)
+            {
+                if(kind & CachedRet)
                 {
                     insertBlock(BasicBlock(start, addr, 0, 0)); //leaf block
                     break;
                 }
-                else if(mZydis.IsJump() || mZydis.IsLoop())
+                else if(kind & CachedJump)
                 {
-                    auto dest1 = getReferenceOperand();
-                    auto dest2 = mZydis.GetId() != ZYDIS_MNEMONIC_JMP ? addr + mZydis.Size() : 0;
+                    duint dest1 = 0, dest2 = 0;
+                    auto cached = mBranchCache.find(addr);
+                    if(cached != mBranchCache.end())
+                    {
+                        dest1 = cached->second.dest1;
+                        dest2 = cached->second.dest2;
+                        if(verifyWalk)
+                        {
+                            // Diagnostic: the cached branch information must match a
+                            // fresh decode of the same bytes.
+                            if(mZydis.Decode(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+                            {
+                                auto checkDest1 = getReferenceOperand();
+                                auto checkDest2 = mZydis.GetId() != ZYDIS_MNEMONIC_JMP ? addr + mZydis.Size() : 0;
+                                if(checkDest1 != dest1 || checkDest2 != dest2)
+                                    dprintf("walk mismatch %p: cache %p/%p decode %p/%p\n", addr, dest1, dest2, checkDest1, checkDest2);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        mZydis.Decode(addr, translateAddr(addr), MAX_DISASM_BUFFER);
+                        dest1 = getReferenceOperand();
+                        dest2 = mZydis.GetId() != ZYDIS_MNEMONIC_JMP ? addr + mZydis.Size() : 0;
+                    }
                     insertBlock(BasicBlock(start, addr, dest1, dest2));
                     insertParent(dest1, start);
                     insertParent(dest2, start);
                     break;
                 }
-                addr += mZydis.Size();
+                addr += size;
             }
             else
                 addr++;
@@ -199,6 +319,9 @@ void ControlFlowAnalysis::BasicBlocks()
         }
     }
     mBlockStarts.clear();
+    mInstrCache.clear();
+    mInstrCache.shrink_to_fit();
+    mBranchCache.clear();
 
 #ifdef _WIN64
     auto count = 0;
@@ -221,6 +344,8 @@ void ControlFlowAnalysis::Functions()
 {
     typedef std::pair<BasicBlock*, const UintSet*> DelayedBlock;
     std::vector<DelayedBlock> delayedBlocks;
+    {
+    AnalysisProfiler::Zone zone("Functions::classify");
     for(auto & it : mBlocks)
     {
         auto block = &it.second;
@@ -231,9 +356,11 @@ void ControlFlowAnalysis::Functions()
             {
                 auto functionStart = block->start;
                 block->function = functionStart;
-                UintSet functionBlocks;
-                functionBlocks.insert(functionStart);
-                mFunctions[functionStart] = functionBlocks;
+                // Only iterated later (function ranges), so a flat vector avoids
+                // one hash set allocation per function.
+                auto & functionBlocks = mFunctions[functionStart];
+                functionBlocks.reserve(16);
+                functionBlocks.push_back(functionStart);
             }
             else //in function
             {
@@ -247,9 +374,12 @@ void ControlFlowAnalysis::Functions()
         else
             DebugBreak(); //this should not happen
     }
+    }
     auto delayedCount = int(delayedBlocks.size());
     dprintf("%d/%d delayed blocks...\n", delayedCount, int(mBlocks.size()));
     auto resolved = 0;
+    {
+        AnalysisProfiler::Zone zone("Functions::delayed");
     for(auto & delayedBlock : delayedBlocks)
     {
         auto block = delayedBlock.first;
@@ -274,8 +404,11 @@ void ControlFlowAnalysis::Functions()
         block->function = function;
         resolved++;
     }
+    }
     dprintf("%d/%d delayed blocks resolved (%d/%d still left, probably unreferenced functions)\n", resolved, delayedCount, delayedCount - resolved, int(mBlocks.size()));
     auto unreferencedCount = 0;
+    {
+        AnalysisProfiler::Zone zone("Functions::invert");
     for(const auto & block : mBlocks)
     {
         auto found = mFunctions.find(block.second.function);
@@ -284,7 +417,8 @@ void ControlFlowAnalysis::Functions()
             unreferencedCount++;
             continue;
         }
-        found->second.insert(block.second.start);
+        found->second.push_back(block.second.start);
+    }
     }
     dprintf("%d/%u unreferenced blocks\n", unreferencedCount, DWORD(mBlocks.size()));
     dprintf("%u functions found!\n", DWORD(mFunctions.size()));

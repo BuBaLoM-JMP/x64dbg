@@ -3,6 +3,7 @@
 
 #include "_global.h"
 #include "analysis.h"
+#include "analysis_profiler.h"
 #include "addrinfo.h"
 #include <functional>
 #include <unordered_set>
@@ -47,11 +48,40 @@ private:
 
     duint mModuleBase = 0;
 
+    // Profiling counters (cheap locals, reported once per run).
+    uint64_t mDecodedStarts = 0;
+    uint64_t mDecodedBlocks = 0;
+    uint64_t mDecodeFailures = 0;
+
+    // Decode cache filled by BasicBlockStarts. BasicBlocks walks it instead of
+    // decoding the whole module a second time; the linear sweep already saw
+    // every instruction, so only branch/terminator details are kept aside.
+    enum CachedKind : uint8_t
+    {
+        CachedRet = 1 << 0,
+        CachedJump = 1 << 1,
+        CachedCall = 1 << 2,
+        CachedFilling = 1 << 3,
+    };
+
+    struct CachedBranch
+    {
+        duint dest1;
+        duint dest2;
+        uint8_t kind;
+    };
+
+    // Packed per-offset decode cache: high nibble = instruction length (x86
+    // instructions are at most 15 bytes), low nibble = CachedKind flags.
+    // 0 means "not decoded yet".
+    std::vector<uint8_t> mInstrCache;
+    std::unordered_map<duint, CachedBranch> mBranchCache;
+
     UintSet mBlockStarts;
     UintSet mFunctionStarts;
     std::unordered_map<duint, BasicBlock> mBlocks; //start of block -> block
     std::unordered_map<duint, UintSet> mParentMap; //start child -> parents
-    std::unordered_map<duint, UintSet> mFunctions; //function start -> function block starts
+    std::unordered_map<duint, std::vector<duint>> mFunctions; //function start -> function block starts
     std::vector<Range> mFunctionRanges; //function start -> function range TODO: smarter stuff with overlapping ranges
 
     void BasicBlockStarts();

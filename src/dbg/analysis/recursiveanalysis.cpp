@@ -1,6 +1,8 @@
 #include "recursiveanalysis.h"
 #include <queue>
+#include "analysis_profiler.h"
 #include "console.h"
+#include "module.h"
 #include "filehelper.h"
 #include "function.h"
 #include "label.h"
@@ -21,13 +23,28 @@ RecursiveAnalysis::RecursiveAnalysis(duint base, duint size, duint entryPoint, b
 
 void RecursiveAnalysis::Analyse()
 {
+    char moduleName[256] = "";
+    if(mBase)
+        ModNameFromAddr(mBase, moduleName, true);
+    AnalysisProfiler::Session session("RecursiveAnalysis::Analyse", mBase, mSize, moduleName);
+
     //TODO: implement queue to analyze multiple functions
-    analyzeFunction(mEntryPoint);
-    analyzeLoops(mEntryPoint);
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::analyzeFunction");
+        analyzeFunction(mEntryPoint);
+    }
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::analyzeLoops");
+        analyzeLoops(mEntryPoint);
+    }
+    AnalysisProfiler::add("functions", mFunctions.size());
+    AnalysisProfiler::add("xrefs_total", mXrefs.size());
+    session.end();
 }
 
 void RecursiveAnalysis::SetMarkers()
 {
+    AnalysisProfiler::Session session("RecursiveAnalysis::SetMarkers", mBase, mSize, nullptr);
     DbCallbackBatcher batcher;
 
     if(mDump)
@@ -35,6 +52,8 @@ void RecursiveAnalysis::SetMarkers()
             FileHelper::WriteAllText(StringUtils::sprintf("cfgraph_%p.dot", function.second.entryPoint), GraphToDot(function.second));
 
     //set function ranges
+    {
+    AnalysisProfiler::Zone zone("RecursiveAnalysis::function_ranges");
     for(const auto & functionItr : mFunctions)
     {
         // Split functions with multiple chunks (either due to tail calls or PGO)
@@ -64,7 +83,7 @@ void RecursiveAnalysis::SetMarkers()
         {
             auto disasmLen = [this](duint addr) -> size_t
             {
-                if(!mZydis.Disassemble(addr, translateAddr(addr)))
+                if(!mZydis.Decode(addr, translateAddr(addr)))
                     return 1;
                 return mZydis.Size();
             };
@@ -140,22 +159,38 @@ void RecursiveAnalysis::SetMarkers()
             LoopAdd(loopRange.first, loopRange.second, false, loopInstructionCount);
         }
     }
+    AnalysisProfiler::add("functions_added", mFunctions.size());
+    }
 
     //set xrefs
-    for(const auto & xref : mXrefs)
-        XrefAdd(xref.addr, xref.from);
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::xrefs_database");
+        for(const auto & xref : mXrefs)
+            XrefAdd(xref.addr, xref.from);
+        AnalysisProfiler::add("xrefs_added", mXrefs.size());
+    }
 
-    GuiUpdateAllViews();
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::gui_update");
+        GuiUpdateAllViews();
+    }
+    session.end();
 }
 
 void RecursiveAnalysis::analyzeFunction(duint entryPoint)
 {
+    const uint64_t functionStartTicks = AnalysisProfiler::ticks();
+    uint64_t pass1Instructions = 0;
+    const size_t xrefsBefore = mXrefs.size();
+
     //first pass: BFS through the disassembly starting at entryPoint
     CFGraph graph(entryPoint);
     UintSet visited;
     std::queue<duint> queue;
-    visited.reserve(queue.size());
+    visited.reserve(1024);
     queue.push(graph.entryPoint);
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::pass1_bfs");
     while(!queue.empty())
     {
         auto start = queue.front();
@@ -183,11 +218,12 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
             }
 
             node.icount++;
-            if(!mZydis.Disassemble(node.end, translateAddr(node.end)))
+            if(!mZydis.Decode(node.end, translateAddr(node.end)))
             {
                 node.end++;
                 continue;
             }
+            pass1Instructions++;
 
             //do xref analysis on the instruction
             XREF xref;
@@ -275,7 +311,10 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
             node.end += mZydis.Size();
         }
     }
+    }
     //second pass: split overlapping blocks introduced by backedges
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::pass2_split");
     for(auto & nodeIt : graph.nodes)
     {
         auto & node = nodeIt.second;
@@ -284,7 +323,7 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
         while(addr < node.end)
         {
             icount++;
-            auto size = mZydis.Disassemble(addr, translateAddr(addr)) ? mZydis.Size() : 1;
+            auto size = mZydis.Decode(addr, translateAddr(addr)) ? mZydis.Size() : 1;
             if(graph.nodes.count(addr + size))
             {
                 node.end = addr;
@@ -298,7 +337,10 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
             addr += size;
         }
     }
+    }
     //third pass: correct the parents + add brtrue and brfalse to the exits + get data
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::pass3_instrs");
     graph.parents.clear();
     for(auto & nodeIt : graph.nodes)
     {
@@ -317,7 +359,7 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
         auto addr = node.start;
         while(addr <= node.end) //disassemble all instructions
         {
-            auto size = mZydis.Disassemble(addr, translateAddr(addr)) ? mZydis.Size() : 1;
+            auto size = mZydis.Decode(addr, translateAddr(addr)) ? mZydis.Size() : 1;
             if(mZydis.IsCall() && mZydis.OpCount()) //call reg / call [reg+X]
             {
                 auto & op = mZydis[0];
@@ -342,7 +384,10 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
             addr += size;
         }
     }
+    }
     //fourth pass: allow plugins to manipulate the graph
+    {
+        AnalysisProfiler::Zone zone("RecursiveAnalysis::pass4_plugins");
     if(mUsePlugins && !plugincbempty(CB_ANALYZE))
     {
         PLUG_CB_ANALYZE info;
@@ -350,6 +395,11 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
         plugincbcall(CB_ANALYZE, &info);
         graph = BridgeCFGraph(&info.graph, true);
     }
+    }
+    AnalysisProfiler::add("instructions_pass1", pass1Instructions);
+    AnalysisProfiler::add("nodes", graph.nodes.size());
+    AnalysisProfiler::add("xrefs", mXrefs.size() - xrefsBefore);
+    AnalysisProfiler::function(entryPoint, AnalysisProfiler::ticks() - functionStartTicks, graph.nodes.size(), pass1Instructions);
     mFunctions.emplace(entryPoint, graph);
 }
 

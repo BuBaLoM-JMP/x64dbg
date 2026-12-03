@@ -18,12 +18,57 @@
 #include "TraceRecord.h"
 #include "dbghelp_safe.h"
 
-bool cbInstrAnalyse(int argc, char* argv[])
+// Resolve the module an analysis command should run on. An explicit module name
+// or address is accepted (scripts and the headless build have no GUI selection);
+// without arguments the old behaviour is kept.
+static bool getAnalysisModule(int argc, char* argv[], duint & base, duint & size)
 {
+    if(argc > 1 && argv[1] != nullptr && argv[1][0] != '\0')
+    {
+        // Module names are resolved first: "analyze module" must cover the whole
+        // image, while MemFindBaseAddr would only return the first mapped region
+        // (often just the PE headers page).
+        auto moduleBase = ModBaseFromName(argv[1]);
+        if(moduleBase)
+        {
+            base = moduleBase;
+            size = ModSizeFromAddr(moduleBase);
+            return true;
+        }
+        duint value = 0;
+        if(valfromstring(argv[1], &value, false))
+        {
+            auto containingModule = ModBaseFromAddr(value);
+            if(containingModule)
+            {
+                base = containingModule;
+                size = ModSizeFromAddr(containingModule);
+                return true;
+            }
+            size = 0;
+            auto foundBase = MemFindBaseAddr(value, &size);
+            if(foundBase)
+            {
+                base = foundBase;
+                return true;
+            }
+        }
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Unknown module or address \"%s\"!\n"), argv[1]);
+        return false;
+    }
+
     SELECTIONDATA sel;
     GuiSelectionGet(GUI_DISASSEMBLY, &sel);
-    duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+    size = 0;
+    base = MemFindBaseAddr(sel.start, &size);
+    return base != 0;
+}
+
+bool cbInstrAnalyse(int argc, char* argv[])
+{
+    duint base = 0, size = 0;
+    if(!getAnalysisModule(argc, argv, base, size))
+        return false;
     LinearAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
@@ -33,10 +78,9 @@ bool cbInstrAnalyse(int argc, char* argv[])
 
 bool cbInstrExanalyse(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
-    duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+    duint base = 0, size = 0;
+    if(!getAnalysisModule(argc, argv, base, size))
+        return false;
     ExceptionDirectoryAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
@@ -47,12 +91,16 @@ bool cbInstrExanalyse(int argc, char* argv[])
 bool cbInstrCfanalyse(int argc, char* argv[])
 {
     bool exceptionDirectory = false;
-    if(argc > 1)
+    if(argc > 1 && argv[1] != nullptr &&
+            (!_stricmp(argv[1], "1") || !_stricmp(argv[1], "true") || !_stricmp(argv[1], "exdir")))
+    {
         exceptionDirectory = true;
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
-    duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+        argc--;
+        argv++;
+    }
+    duint base = 0, size = 0;
+    if(!getAnalysisModule(argc, argv, base, size))
+        return false;
     ControlFlowAnalysis anal(base, size, exceptionDirectory);
     anal.Analyse();
     anal.SetMarkers();
@@ -73,10 +121,9 @@ bool cbInstrAnalyseNukem(int argc, char* argv[])
 
 bool cbInstrAnalxrefs(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
-    duint size = 0;
-    auto base = MemFindBaseAddr(sel.start, &size);
+    duint base = 0, size = 0;
+    if(!getAnalysisModule(argc, argv, base, size))
+        return false;
     XrefsAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
@@ -110,10 +157,9 @@ bool cbInstrAnalrecur(int argc, char* argv[])
 
 bool cbInstrAnalyseadv(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
-    duint size = 0;
-    auto base = MemFindBaseAddr(sel.start, &size);
+    duint base = 0, size = 0;
+    if(!getAnalysisModule(argc, argv, base, size))
+        return false;
     AdvancedAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
