@@ -1,4 +1,5 @@
 #include "xrefs.h"
+#include "database_writer.h"
 #include "addrinfo.h"
 #include "analysis/analysis_profiler.h"
 #include "database_cb_batcher.h"
@@ -299,9 +300,14 @@ void XrefDelRange(duint Start, duint End)
     xrefs.DeleteRange(Start, End, false);
 }
 
-void XrefCacheSave(JSON Root)
+void XrefCacheSave(DbJsonWriter & writer)
 {
-    xrefs.CacheSave(Root);
+    xrefs.CacheSave(writer);
+}
+
+void XrefCacheLoadArray(JSON jsonValues)
+{
+    xrefs.CacheLoadArray(jsonValues);
 }
 
 void XrefCacheLoad(JSON Root)

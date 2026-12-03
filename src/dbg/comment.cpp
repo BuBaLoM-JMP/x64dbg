@@ -1,4 +1,5 @@
 #include "comment.h"
+#include "database_writer.h"
 #include "database_cb_batcher.h"
 
 struct CommentSerializer : AddrInfoSerializer<COMMENTSINFO>
@@ -80,9 +81,9 @@ void CommentDelRange(duint Start, duint End, bool Manual)
     comments.DeleteRange(Start, End, Manual);
 }
 
-void CommentCacheSave(JSON Root)
+void CommentCacheSave(DbJsonWriter & writer)
 {
-    comments.CacheSave(Root);
+    comments.CacheSave(writer);
 }
 
 void CommentCacheLoad(JSON Root)

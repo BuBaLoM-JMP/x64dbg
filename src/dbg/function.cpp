@@ -1,4 +1,5 @@
 #include "function.h"
+#include "database_writer.h"
 #include "module.h"
 #include "memory.h"
 #include "threading.h"
@@ -127,9 +128,9 @@ void FunctionDelRange(duint Start, duint End, bool DeleteManual)
     }
 }
 
-void FunctionCacheSave(JSON Root)
+void FunctionCacheSave(DbJsonWriter & writer)
 {
-    functions.CacheSave(Root);
+    functions.CacheSave(writer);
 }
 
 void FunctionCacheLoad(JSON Root)
@@ -137,6 +138,11 @@ void FunctionCacheLoad(JSON Root)
     DbCallbackBatcher batcher(true);
     functions.CacheLoad(Root);
     functions.CacheLoad(Root, "auto"); //legacy support
+}
+
+void FunctionCacheLoadArray(JSON jsonValues)
+{
+    functions.CacheLoadArray(jsonValues);
 }
 
 bool FunctionEnum(FUNCTIONSINFO* List, size_t* Size)
