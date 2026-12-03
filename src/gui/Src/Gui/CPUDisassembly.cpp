@@ -917,33 +917,58 @@ void CPUDisassembly::assembleSlot()
 
     AssembleDialog assembleDialog(this);
 
+    // Maximum number of instructions a single dialog invocation pre-fills. A
+    // bigger selection would make the dialog and the live validation sluggish.
+    const int maxBlockLines = 200;
+
     do
     {
-        dsint rva = getInitialSelection();
+        dsint rva = getSelectionStart();
+        dsint selectionEnd = getSelectionEnd();
+        if(selectionEnd < rva)
+            selectionEnd = rva;
         duint va = rvaToVa(rva);
         unfold(rva);
-        QString addrText = ToPtrString(va);
+        const QString addrText = ToPtrString(va);
 
-        Instruction_t instr = this->DisassembleAt(rva);
+        // Collect every selected instruction: the dialog shows them one per
+        // line and the whole block can be replaced at once.
+        QStringList instructions;
+        dsint blockEnd = rva;
+        dsint cursor = rva;
+        while(cursor <= selectionEnd && instructions.size() < maxBlockLines)
+        {
+            const Instruction_t instr = this->DisassembleAt(cursor);
+            if(instr.length <= 0)
+                break;
+            instructions << instr.instStr;
+            blockEnd = cursor + instr.length;
+            cursor = blockEnd;
+        }
+        if(instructions.isEmpty())
+        {
+            const Instruction_t instr = this->DisassembleAt(rva);
+            instructions << instr.instStr;
+            blockEnd = rva + qMax(1, instr.length);
+        }
+        const duint blockSize = duint(blockEnd - rva);
 
-        QString actual_inst = instr.instStr;
-
-        bool assembly_error;
+        QStringList currentBlock = instructions;
+        bool assembly_error = false;
         do
         {
-            char error[MAX_ERROR_SIZE] = "";
-
             assembly_error = false;
 
             assembleDialog.setSelectedInstrVa(va);
-            if(ConfigBool("Disassembler", "Uppercase"))
-                actual_inst = actual_inst.toUpper().replace(QRegularExpression("0X([0-9A-F]+)"), "0x\\1");
-            assembleDialog.setTextEditValue(actual_inst);
-            assembleDialog.setWindowTitle(tr("Assemble at %1").arg(addrText));
+            assembleDialog.setOriginalSize(blockSize);
             assembleDialog.setFillWithNopsChecked(ConfigBool("Disassembler", "FillNOPs"));
             assembleDialog.setKeepSizeChecked(ConfigBool("Disassembler", "KeepSize"));
+            assembleDialog.setInstructionBlock(currentBlock);
+            assembleDialog.setWindowTitle(currentBlock.size() > 1
+                                          ? tr("Assemble %1 instructions at %2").arg(currentBlock.size()).arg(addrText)
+                                          : tr("Assemble at %1").arg(addrText));
 
-            auto exec = assembleDialog.exec();
+            const auto exec = assembleDialog.exec();
 
             Config()->setBool("Disassembler", "FillNOPs", assembleDialog.bFillWithNopsChecked);
             Config()->setBool("Disassembler", "KeepSize", assembleDialog.bKeepSizeChecked);
@@ -951,44 +976,118 @@ void CPUDisassembly::assembleSlot()
             if(exec != QDialog::Accepted)
                 return;
 
-            //sanitize the expression (just simplifying it by removing excess whitespaces)
-            auto expression = assembleDialog.editText.simplified();
-
-            //if the instruction its unknown or is the old instruction or empty (easy way to skip from GUI) skipping
-            if(expression == QString("???") || expression.toLower() == instr.instStr.toLower() || expression == QString(""))
-                break;
-
-            if(!DbgFunctions()->AssembleAtEx(va, expression.toUtf8().constData(), error, assembleDialog.bFillWithNopsChecked))
+            const QStringList lines = assembleDialog.getInstructionLines();
+            if(lines.isEmpty())
             {
-                QMessageBox msg(QMessageBox::Critical, tr("Error!"), tr("Failed to assemble instruction \" %1 \" (%2)").arg(expression).arg(error));
+                // "OK" with an empty editor: skip the block and continue with
+                // the instruction that follows it.
+                duint skipRva = duint(rva) + blockSize;
+                if(mMemPage && mMemPage->getSize() > 0)
+                    skipRva = qMin(skipRva, duint(mMemPage->getSize() - 1));
+                setSingleSelection(skipRva);
+                GuiUpdateAllViews();
+                break;
+            }
+
+            const AssembleBlockResult block = AssembleDialog::assembleBlock(va, lines, blockSize);
+            const bool keepSizeExceeded = assembleDialog.bKeepSizeChecked && block.totalSize > int(blockSize);
+            if(block.errorCount > 0 || keepSizeExceeded)
+            {
+                QString message;
+                if(keepSizeExceeded)
+                {
+                    message = tr("The new instructions are %1 byte(s) bigger than the selected %2 byte(s).\n"
+                                 "Uncheck \"Keep Size\" or select a bigger range.")
+                              .arg(block.totalSize - int(blockSize)).arg(blockSize);
+                }
+                else
+                {
+                    int lineNumber = 0;
+                    QString lineError;
+                    for(int i = 0; i < block.lines.size(); ++i)
+                    {
+                        if(!block.lines.at(i).error.isEmpty())
+                        {
+                            lineNumber = i + 1;
+                            lineError = block.lines.at(i).error;
+                            break;
+                        }
+                    }
+                    message = tr("Failed to assemble line %1 (%2).").arg(lineNumber).arg(lineError);
+                }
+                QMessageBox msg(QMessageBox::Critical, tr("Error!"), message);
                 msg.setWindowIcon(DIcon("compile-error"));
                 msg.setParent(this, Qt::Dialog);
                 msg.setWindowFlags(msg.windowFlags() & (~Qt::WindowContextHelpButtonHint));
                 msg.exec();
-                actual_inst = expression;
+                currentBlock = lines;
                 assembly_error = true;
+                continue;
             }
+
+            bool patchFailed = false;
+            bool changed = false;
+            for(const AssembleLineResult & line : block.lines)
+            {
+                if(line.skipped || line.bytes.isEmpty())
+                    continue;
+                QByteArray oldBytes(line.size, 0);
+                if(DbgMemRead(line.address, oldBytes.data(), oldBytes.size()) && oldBytes == line.bytes)
+                    continue; // the bytes are already there
+                if(!DbgFunctions()->MemPatch(line.address, reinterpret_cast<const unsigned char*>(line.bytes.constData()), line.bytes.size()))
+                {
+                    QMessageBox msg(QMessageBox::Critical, tr("Error!"), tr("Failed to write process memory at %1.").arg(ToPtrString(line.address)));
+                    msg.setWindowIcon(DIcon("compile-error"));
+                    msg.setParent(this, Qt::Dialog);
+                    msg.setWindowFlags(msg.windowFlags() & (~Qt::WindowContextHelpButtonHint));
+                    msg.exec();
+                    patchFailed = true;
+                    break;
+                }
+                changed = true;
+            }
+            if(patchFailed)
+            {
+                currentBlock = lines;
+                assembly_error = true;
+                continue;
+            }
+
+            // "Fill with NOP's": keep the size of the replaced block by
+            // padding its tail with NOPs.
+            if(assembleDialog.bFillWithNopsChecked && block.totalSize < int(blockSize))
+            {
+                const int nopCount = int(blockSize) - block.totalSize;
+                QByteArray nops(nopCount, 0x90);
+                if(DbgFunctions()->MemPatch(va + block.totalSize, reinterpret_cast<const unsigned char*>(nops.constData()), nops.size()))
+                    changed = true;
+            }
+            if(changed)
+                GuiUpdatePatches();
+
+            // Select the first instruction after the patched block.
+            duint nextOffset = duint(block.totalSize);
+            if(assembleDialog.bFillWithNopsChecked)
+                nextOffset = qMax(nextOffset, blockSize);
+            if(assembleDialog.bKeepSizeChecked)
+                nextOffset = blockSize;
+            duint nextRva = duint(rva) + nextOffset;
+            if(mMemPage && mMemPage->getSize() > 0)
+                nextRva = qMin(nextRva, duint(mMemPage->getSize() - 1));
+
+            const auto botRVA = getTableOffset();
+            const auto topRVA = getInstructionRVA(getTableOffset(), getNbrOfLineToPrint() - 1);
+
+            setSingleSelection(nextRva);
+            if(nextRva < botRVA)
+                setTableOffset(nextRva);
+            else if(nextRva >= topRVA)
+                setTableOffset(getInstructionRVA(nextRva, -(dsint)getNbrOfLineToPrint() + 2));
+
+            //refresh view
+            GuiUpdateAllViews();
         }
         while(assembly_error);
-
-        //select next instruction after assembling
-        setSingleSelection(rva);
-
-        auto botRVA = getTableOffset();
-        auto topRVA = getInstructionRVA(getTableOffset(), getNbrOfLineToPrint() - 1);
-
-        // TODO: this seems dumb
-        auto instrSize = getInstructionRVA(rva, 1) - rva - 1;
-        expandSelectionUpTo(rva + instrSize);
-        selectNext(false);
-
-        if(getSelectionStart() < botRVA)
-            setTableOffset(getSelectionStart());
-        else if(getSelectionEnd() >= topRVA)
-            setTableOffset(getInstructionRVA(getSelectionEnd(), -(dsint)getNbrOfLineToPrint() + 2));
-
-        //refresh view
-        GuiUpdateAllViews();
     }
     while(1);
 }
