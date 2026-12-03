@@ -1,5 +1,10 @@
 # x64dbg
 
+> **This is a personal fork.** On top of the upstream `development` branch it adds analysis and
+> database optimizations, a heuristic dead-code command, a `PE structures` tab, memory regions
+> selected with Alt+Left click and a reworked multi-line assembler. The differences are described
+> in [FORK.md](FORK.md) (English) and [FORK_RU.md](FORK_RU.md) (по-русски).
+
 <img width="100" src="https://github.com/x64dbg/x64dbg/raw/development/src/bug_black.png"/>
 
 [![Crowdin](https://d322cqt584bo4o.cloudfront.net/x64dbg/localized.svg)](https://translate.x64dbg.com) [![Download x64dbg](https://img.shields.io/sourceforge/dm/x64dbg.svg)](https://sourceforge.net/projects/x64dbg/files/latest/download) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/x64dbg/x64dbg)
