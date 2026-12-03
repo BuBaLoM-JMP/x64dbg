@@ -378,7 +378,9 @@ static void registercommands()
     dbgcmdnew("analxrefs,analx", cbInstrAnalxrefs, true); //analyze xrefs
     dbgcmdnew("analrecur,analr", cbInstrAnalrecur, true); //analyze a single function
     dbgcmdnew("analadv", cbInstrAnalyseadv, true); //analyze xref,function and data
+#ifdef _WIN64
     dbgcmdnew("heur,heuranal,heuranalyse,heuranalyze", cbInstrHeuranalyse, true); //heuristic dead/obfuscated code analysis
+#endif //_WIN64
     dbgcmdnew("traceexecute", cbInstrTraceexecute, true); //execute trace record on address TODO: undocumented
 
     dbgcmdnew("virtualmod", cbInstrVirtualmod, true); //virtual module
