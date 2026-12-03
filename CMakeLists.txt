@@ -234,6 +234,7 @@ set(dbg_SOURCES
 	"src/dbg/analysis/analysis.h"
 	"src/dbg/analysis/analysis_nukem.cpp"
 	"src/dbg/analysis/analysis_nukem.h"
+	"src/dbg/analysis/analysis_profiler.h"
 	"src/dbg/analysis/controlflowanalysis.cpp"
 	"src/dbg/analysis/controlflowanalysis.h"
 	"src/dbg/analysis/exceptiondirectoryanalysis.cpp"
