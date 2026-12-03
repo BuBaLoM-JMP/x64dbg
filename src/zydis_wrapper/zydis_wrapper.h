@@ -31,6 +31,12 @@ public:
     bool Disassemble(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFER]);
     bool Disassemble(uint64_t addr, const unsigned char* data, size_t size);
     bool DisassembleSafe(uint64_t addr, const unsigned char* data, size_t size);
+    // Decode without formatting the instruction text. The analysis passes only
+    // need the decoded fields (size, mnemonic, operands, branch destination), so
+    // skipping the formatter is a large speed-up for whole-module analysis.
+    // InstructionText()/OperandText() are not valid after Decode().
+    bool Decode(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFER]);
+    bool Decode(uint64_t addr, const unsigned char* data, size_t size);
     const ZydisDisassembledInstruction* GetInstr() const;
     bool Success() const;
     const char* RegName(ZydisRegister reg) const;
@@ -51,6 +57,37 @@ public:
     const char* MemSizeName(size_t size) const;
     uint64_t BranchDestination() const;
     uint64_t ResolveOpValue(uint8_t opindex, const std::function<uint64_t(ZydisRegister)> & resolveReg) const;
+
+    // Template overload for the analysis passes: they call this per operand with
+    // a "registers are unknown" lambda, and constructing a std::function for it
+    // allocates on MSVC. Keeping the same body inline removes that allocation.
+    template<typename TResolveRegister>
+    uint64_t ResolveOpValue(uint8_t opindex, const TResolveRegister & resolveReg) const
+    {
+        uint64_t dest = 0;
+        const auto & op = mInstr.operands[opindex];
+        switch(op.type)
+        {
+        case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+            dest = uint64_t(op.imm.value.u);
+            if(!IsBranchType(Zydis::BTJmp | Zydis::BTCall | Zydis::BTLoop | Zydis::BTXbegin))
+                dest &= (uint64_t(-1) >> (sizeof(uint64_t) * 8 - mInstr.info.operand_width));
+            break;
+        case ZYDIS_OPERAND_TYPE_REGISTER:
+            dest = resolveReg(op.reg.value);
+            break;
+        case ZYDIS_OPERAND_TYPE_MEMORY:
+            dest = uint64_t(op.mem.disp.value);
+            if(op.mem.base == ZYDIS_REGISTER_RIP) //rip-relative
+                dest += Address() + Size();
+            else
+                dest += resolveReg(op.mem.base) + resolveReg(op.mem.index) * op.mem.scale;
+            break;
+        default:
+            break;
+        }
+        return dest;
+    }
     bool IsBranchGoingToExecute(uint32_t eflags, uint64_t ccx) const;
     static bool IsBranchGoingToExecute(ZydisMnemonic id, uint32_t eflags, uint64_t ccx);
     bool IsConditionalGoingToExecute(uint32_t eflags, uint64_t ccx) const;
@@ -133,4 +170,5 @@ private:
     ZydisDisassembledInstruction mInstr;
     char mInstrText[200];
     bool mSuccess = false;
+    bool decodeInternal(uint64_t addr, const unsigned char* data, size_t size, bool format);
 };
