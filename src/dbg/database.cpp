@@ -5,6 +5,11 @@
 */
 
 #include "lz4/lz4file.h"
+#include "lz4/lz4file_memory.h"
+#include "jansson/json_parallel.h"
+
+#include <string>
+#include <vector>
 #include "console.h"
 #include "breakpoint.h"
 #include "patches.h"
@@ -27,6 +32,7 @@
 #include "debugger.h"
 #include "stringformat.h"
 #include "addresscolor.h"
+#include "database_profiler.h"
 
 /**
 \brief Directory where program databases are stored (usually in \db). UTF-8 encoding.
@@ -43,6 +49,21 @@ duint dbhash = 0;
 */
 char dbpath[deflen];
 
+/**
+\brief Size of a file in bytes, 0 when the file cannot be opened (used by the DB profiler).
+*/
+static uint64_t dbFileSize(const WString & pathW)
+{
+    auto hFile = CreateFileW(pathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if(hFile == INVALID_HANDLE_VALUE)
+        return 0;
+    LARGE_INTEGER size = {};
+    if(!GetFileSizeEx(hFile, &size))
+        size.QuadPart = 0;
+    CloseHandle(hFile);
+    return uint64_t(size.QuadPart);
+}
+
 void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
 {
     EXCLUSIVE_ACQUIRE(LockDatabase);
@@ -52,11 +73,13 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
     auto cmdlinepath = filename ? StringUtils::sprintf("%s%s.cmdline", dbbasepath, filename) : file + String(".cmdline");
     dprintf(QT_TRANSLATE_NOOP("DBG", "Saving database to %s "), file);
     DWORD ticks = GetTickCount();
+    DbProfiler::Session dbProfile("save", file);
     JSON root = json_object();
 
     // Save only command line
     if(saveType == DbLoadSaveType::CommandLine || saveType == DbLoadSaveType::All)
     {
+        DbProfiler::Zone zone("save.cmdline");
         CmdLineCacheSave(root, cmdlinepath);
     }
 
@@ -71,8 +94,16 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
         LoopCacheSave(root);
         XrefCacheSave(root);
         EncodeMapCacheSave(root);
-        TraceRecord.saveToDb(root);
-        BpCacheSave(root);
+        {
+            DbProfiler::TableScope profile("tracerecord");
+            TraceRecord.saveToDb(root);
+            profile.entries(json_object_size(json_object_get(root, "tracerecord")));
+        }
+        {
+            DbProfiler::TableScope profile("breakpoints");
+            BpCacheSave(root);
+            profile.entries(json_array_size(json_object_get(root, "breakpoints")));
+        }
         ModCacheSave(root);
         WatchCacheSave(root);
 
@@ -110,7 +141,10 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             pluginSaveDb.loadSaveType = 0;
             break;
         }
-        plugincbcall(CBTYPE::CB_SAVEDB, &pluginSaveDb);
+        {
+            DbProfiler::Zone zone("save.plugins");
+            plugincbcall(CBTYPE::CB_SAVEDB, &pluginSaveDb);
+        }
         if(json_object_size(pluginRoot))
             json_object_set(root, "plugins", pluginRoot);
         json_decref(pluginRoot);
@@ -123,20 +157,32 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
         }
     }
 
+    // Compression is decided once: a compressed database is dumped in compact form
+    // (cheaper to serialize and to compress), an uncompressed one stays indented so
+    // it can still be inspected/diffed by hand.
+    const bool useCompression = !disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false);
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
     if(!dbfile)
+    {
+        DbProfiler::Zone zone("save.backup");
         CopyFileW(wdbpath.c_str(), (wdbpath + L".bak").c_str(), FALSE); //make a backup
+    }
     if(json_object_size(root))
     {
         auto dumpSuccess = false;
-        auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-        if(hFile != INVALID_HANDLE_VALUE)
         {
-            BufferedWriter bufWriter(hFile);
-            dumpSuccess = !json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
+            DbProfiler::Zone zone("save.dump");
+            auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if(hFile != INVALID_HANDLE_VALUE)
             {
-                return ((BufferedWriter*)data)->Write(buffer, size) ? 0 : -1;
-            }, &bufWriter, JSON_INDENT(1));
+                BufferedWriter bufWriter(hFile);
+                const size_t dumpFlags = useCompression ? JSON_COMPACT : JSON_INDENT(1);
+                dumpSuccess = !json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
+                {
+                    DbProfiler::add("json.bytes", size);
+                    return ((BufferedWriter*)data)->Write(buffer, size) ? 0 : -1;
+                }, &bufWriter, dumpFlags);
+            }
         }
 
         if(!dumpSuccess)
@@ -147,8 +193,20 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             return;
         }
 
-        if(!disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false))
-            LZ4_compress_fileW(wdbpath.c_str(), wdbpath.c_str());
+        if(useCompression)
+        {
+            {
+                DbProfiler::Zone zone("save.compress");
+                DbProfiler::meta("json.size", dbFileSize(wdbpath));
+                Lz4FileMemory::CompressFileW(wdbpath.c_str());
+            }
+            DbProfiler::meta("dd64.size", dbFileSize(wdbpath));
+        }
+        else
+        {
+            DbProfiler::meta("dd64.size", dbFileSize(wdbpath));
+            DbProfiler::meta("compression.disabled", 1);
+        }
     }
     else //remove database when nothing is in there
     {
@@ -190,6 +248,7 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
     else
         dprintf(QT_TRANSLATE_NOOP("DBG", "Loading database from %s "), file);
     DWORD ticks = GetTickCount();
+    DbProfiler::Session dbProfile("load", file);
 
     // Multi-byte (UTF8) file path converted to UTF16
     WString databasePathW = StringUtils::Utf8ToUtf16(file);
@@ -197,6 +256,7 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
     // Check if we should migrate the breakpoints
     bool migrateBreakpoints = false;
     {
+        DbProfiler::Zone zone("load.filetime");
         HANDLE hFile = CreateFileW(databasePathW.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, 0);
         if(hFile != INVALID_HANDLE_VALUE)
         {
@@ -222,38 +282,54 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
         }
     }
 
-    // Decompress the file if compression was enabled
-    bool useCompression = !settingboolget("Engine", "DisableDatabaseCompression", false);
-    LZ4_STATUS lzmaStatus = LZ4_INVALID_ARCHIVE;
+    // Read the file into memory, decompressing it into a buffer instead of into the
+    // database file itself: the old path rewrote the .dd64 twice (decompress, parse,
+    // recompress) and left a decompressed database behind if the process died.
+    const bool useCompression = !settingboolget("Engine", "DisableDatabaseCompression", false);
+    std::vector<char> dbData;
+    LZ4_STATUS lzmaStatus;
     {
-        lzmaStatus = LZ4_decompress_fileW(databasePathW.c_str(), databasePathW.c_str());
-
-        // Check return code
-        if(useCompression && lzmaStatus != LZ4_SUCCESS && lzmaStatus != LZ4_INVALID_ARCHIVE)
-        {
-            dputs(QT_TRANSLATE_NOOP("DBG", "\nInvalid database file!"));
-            return;
-        }
+        DbProfiler::Zone zone("load.decompress");
+        DbProfiler::meta("dd64.size", dbFileSize(databasePathW));
+        lzmaStatus = Lz4FileMemory::ReadIntoMemory(databasePathW.c_str(), dbData);
+        DbProfiler::meta("json.size", dbData.size());
     }
 
-    // Map the database file
-    FileMap<char> dbMap;
-    if(!dbMap.Map(databasePathW.c_str()))
+    if(lzmaStatus == LZ4_FAILED_OPEN_INPUT)
     {
         String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
         dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to read database file !(GetLastError() = %s)\n"), error.c_str());
         return;
     }
 
+    // Check return code
+    if(useCompression && lzmaStatus != LZ4_SUCCESS && lzmaStatus != LZ4_INVALID_ARCHIVE)
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "\nInvalid database file!"));
+        return;
+    }
+
     // Deserialize JSON and validate
-    JSON root = json_loadb(dbMap.Data(), dbMap.Size(), 0, 0);
-
-    // Unmap the database file
-    dbMap.Unmap();
-
-    // Restore the old, compressed file
-    if(lzmaStatus != LZ4_INVALID_ARCHIVE && useCompression)
-        LZ4_compress_fileW(databasePathW.c_str(), databasePathW.c_str());
+    JSON root;
+    {
+        DbProfiler::Zone zone("load.parse");
+        JsonParallel::Stats jsonStats;
+        root = JsonParallel::load(dbData.data(), dbData.size(), &jsonStats);
+        if(root)
+        {
+            // Parallel path: the biggest top-level arrays were parsed by several threads.
+            DbProfiler::add("json.chunks", jsonStats.chunks);
+            DbProfiler::meta("json.threads", jsonStats.threads);
+            DbProfiler::meta("json.parallelBytes", jsonStats.parallelBytes);
+            DbProfiler::meta("json.serialBytes", jsonStats.serialBytes);
+        }
+        else
+        {
+            // Fall back to the plain single-threaded parse.
+            DbProfiler::meta("json.parallel", 0);
+            root = json_loadb(dbData.data(), dbData.size(), 0, 0);
+        }
+    }
 
     if(!root)
     {
@@ -264,6 +340,7 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
     // Load only command line
     if(loadType == DbLoadSaveType::CommandLine || loadType == DbLoadSaveType::All)
     {
+        DbProfiler::Zone zone("load.cmdline");
         CmdLineCacheLoad(root);
     }
 
@@ -285,8 +362,16 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
         LoopCacheLoad(root);
         XrefCacheLoad(root);
         EncodeMapCacheLoad(root);
-        TraceRecord.loadFromDb(root);
-        BpCacheLoad(root, migrateBreakpoints);
+        {
+            DbProfiler::TableScope profile("tracerecord");
+            TraceRecord.loadFromDb(root);
+            profile.entries(json_object_size(json_object_get(root, "tracerecord")));
+        }
+        {
+            DbProfiler::TableScope profile("breakpoints");
+            BpCacheLoad(root, migrateBreakpoints);
+            profile.entries(json_array_size(json_object_get(root, "breakpoints")));
+        }
         ModCacheLoad(root);
         WatchCacheLoad(root);
 
@@ -316,6 +401,7 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
                 pluginLoadDb.loadSaveType = 0;
                 break;
             }
+            DbProfiler::Zone zone("load.plugins");
             plugincbcall(CB_LOADDB, &pluginLoadDb);
         }
     }
@@ -335,6 +421,7 @@ void DbClose()
 
 void DbClear(bool terminating)
 {
+    DbProfiler::Session dbProfile("clear", dbpath);
     AddressColorClear(terminating);
     CommentClear(terminating);
     LabelClear(terminating);
