@@ -1,4 +1,4 @@
-#include "controlflowanalysis.h"
+﻿#include "controlflowanalysis.h"
 #include "console.h"
 #include "module.h"
 #include "TitanEngine/TitanEngine.h"
@@ -9,6 +9,17 @@
 #include <algorithm>
 #include <cstdint>
 #include <utility>
+#include <intrin.h>
+
+namespace
+{
+    // Cheap timestamp for the sampled instrumentation of the linear sweep. Only
+    // read when the profiler is enabled, so the normal path is not affected.
+    inline uint64_t sampleTsc()
+    {
+        return __rdtsc();
+    }
+}
 
 ControlFlowAnalysis::ControlFlowAnalysis(duint base, duint size, bool exceptionDirectory)
     : Analysis(base, size)
@@ -143,25 +154,45 @@ void ControlFlowAnalysis::BasicBlockStarts()
     // BasicBlocks derives the "next start" from that order. Reserving changes
     // analysis results, so the historical growth pattern is kept on purpose.
     mBranchCache.reserve(mSize / 16);
+
+    // Sampled timing (one instruction out of SampleRate): shows how much of the
+    // linear sweep is the Zydis call and how much is everything else. The
+    // counters are only written when the profiler is enabled.
+    constexpr uint32_t SampleRate = 16;
+    const bool sample = AnalysisProfiler::enabled();
+    uint64_t sampledDecodeTicks = 0;
+    uint64_t sampledTotalTicks = 0;
+    uint64_t sampledInstructions = 0;
+    uint32_t sampleCounter = 0;
+
     auto bSkipFilling = false;
     for(duint i = 0; i < mSize;)
     {
         auto addr = mBase + i;
-        if(mZydis.Decode(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+        const bool timed = sample && ((sampleCounter++ & (SampleRate - 1)) == 0);
+        const uint64_t sampleStart = timed ? sampleTsc() : 0;
+        const bool decoded = mZydis.Decode(addr, translateAddr(addr), MAX_DISASM_BUFFER);
+        const uint64_t decodeEnd = timed ? sampleTsc() : 0;
+        if(decoded)
         {
             mDecodedStarts++;
             const auto size = mZydis.Size();
-            mInstrCache[i] = uint8_t((std::min<size_t>(size, 15) << 4));
 
             // Classify the instruction for the basic block walk first. This must
             // not depend on the sweep's skip-filling state: BasicBlocks analyses
             // every instruction independently, and the first instruction that
             // ends a filling region can itself be a branch.
+            // The predicates are pure, so they are evaluated once (the wrapper
+            // walks a large mnemonic switch for every call).
+            const bool isRet = mZydis.IsRet();
+            const bool isBranch = mZydis.IsJump() || mZydis.IsLoop();
+            const bool isCall = !isRet && !isBranch && mZydis.IsCall();
+            const bool isFilling = mZydis.IsFilling();
             uint8_t cacheKind = 0;
             CachedBranch branchInfo{ 0, 0, 0 };
-            if(mZydis.IsRet())
+            if(isRet)
                 cacheKind = CachedRet;
-            else if(mZydis.IsJump() || mZydis.IsLoop())
+            else if(isBranch)
             {
                 cacheKind = CachedJump;
                 branchInfo.dest1 = getReferenceOperand();
@@ -169,26 +200,28 @@ void ControlFlowAnalysis::BasicBlockStarts()
                 branchInfo.kind = CachedJump;
                 mBranchCache.emplace(addr, branchInfo);
             }
-            else if(mZydis.IsCall())
+            else if(isCall)
                 cacheKind = CachedCall;
-            if(mZydis.IsFilling())
+            if(isFilling)
                 cacheKind |= CachedFilling;
-            mInstrCache[i] |= cacheKind;
+            // One store per instruction: the low nibble carries the flags the
+            // basic block walk needs, the high nibble the instruction length.
+            mInstrCache[i] = uint8_t((std::min<size_t>(size, 15) << 4) | cacheKind);
 
             // Original linear sweep side effects (unchanged order/semantics).
             if(bSkipFilling) //handle filling skip mode
             {
-                if(!mZydis.IsFilling()) //do nothing until the filling stopped
+                if(!isFilling) //do nothing until the filling stopped
                 {
                     bSkipFilling = false;
                     mBlockStarts.insert(addr);
                 }
             }
-            else if(mZydis.IsRet()) //RET breaks control flow
+            else if(isRet) //RET breaks control flow
             {
                 bSkipFilling = true; //skip INT3/NOP/whatever filling bytes (those are not part of the control flow)
             }
-            else if(mZydis.IsJump() || mZydis.IsLoop()) //branches
+            else if(isBranch) //branches
             {
                 auto dest1 = branchInfo.dest1;
                 duint dest2 = branchInfo.dest2;
@@ -200,7 +233,7 @@ void ControlFlowAnalysis::BasicBlockStarts()
                 if(dest2)
                     mBlockStarts.insert(dest2);
             }
-            else if(mZydis.IsCall())
+            else if(isCall)
             {
                 auto dest1 = getReferenceOperand();
                 if(dest1)
@@ -222,6 +255,20 @@ void ControlFlowAnalysis::BasicBlockStarts()
             mDecodeFailures++;
             i++;
         }
+        if(timed)
+        {
+            const uint64_t now = sampleTsc();
+            sampledDecodeTicks += decodeEnd - sampleStart;
+            sampledTotalTicks += now - sampleStart;
+            sampledInstructions++;
+        }
+    }
+
+    if(sampledInstructions)
+    {
+        AnalysisProfiler::add("sweep_sampled_instructions", sampledInstructions);
+        AnalysisProfiler::add("sweep_sampled_decode_share_ppm", sampledDecodeTicks * 1000000 / sampledTotalTicks);
+        AnalysisProfiler::add("sweep_sampled_rest_share_ppm", (sampledTotalTicks - sampledDecodeTicks) * 1000000 / sampledTotalTicks);
     }
 }
 
@@ -239,15 +286,24 @@ void ControlFlowAnalysis::BasicBlocks()
     mEdges.reserve(mBlockStarts.size());
     if(mBuildParentMap)
         mParentMap.reserve(mBlockStarts.size());
-    for(auto i = mBlockStarts.begin(); i != mBlockStarts.end(); ++i)
+    // Snapshot the block starts in iteration order. The walk needs the "next"
+    // start for every block: taking it from a flat copy avoids chasing hash nodes
+    // for both the iterator increment and std::next(), and the order stays
+    // exactly the one the hash set produced (it decides the analysis result).
+    std::vector<duint> blockOrder;
+    blockOrder.reserve(mBlockStarts.size());
+    for(auto start : mBlockStarts)
+        blockOrder.push_back(start);
+    mBlockStarts.clear();
+
+    for(size_t blockIndex = 0; blockIndex < blockOrder.size(); blockIndex++)
     {
-        auto start = *i;
+        auto start = blockOrder[blockIndex];
         if(!inRange(start))
             continue;
         auto nextStart = mBase + mSize;
-        auto next = std::next(i);
-        if(next != mBlockStarts.end())
-            nextStart = *next;
+        if(blockIndex + 1 < blockOrder.size())
+            nextStart = blockOrder[blockIndex + 1];
         for(duint addr = start, prevaddr; addr < mBase + mSize;)
         {
             prevaddr = addr;
@@ -328,7 +384,6 @@ void ControlFlowAnalysis::BasicBlocks()
             }
         }
     }
-    mBlockStarts.clear();
     mInstrCache.clear();
     mInstrCache.shrink_to_fit();
     mBranchCache.clear();
