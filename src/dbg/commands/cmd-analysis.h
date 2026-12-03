@@ -9,6 +9,7 @@ bool cbInstrAnalyseNukem(int argc, char* argv[]);
 bool cbInstrAnalxrefs(int argc, char* argv[]);
 bool cbInstrAnalrecur(int argc, char* argv[]);
 bool cbInstrAnalyseadv(int argc, char* argv[]);
+bool cbInstrHeuranalyse(int argc, char* argv[]);
 
 bool cbInstrVirtualmod(int argc, char* argv[]);
 bool cbDebugDownloadSymbol(int argc, char* argv[]);

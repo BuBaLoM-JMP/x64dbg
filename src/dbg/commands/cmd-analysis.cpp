@@ -8,6 +8,7 @@
 #include "analysis_nukem.h"
 #include "xrefsanalysis.h"
 #include "recursiveanalysis.h"
+#include "heuristicsanalysis.h"
 #include "value.h"
 #include "advancedanalysis.h"
 #include "debugger.h"
@@ -163,6 +164,49 @@ bool cbInstrAnalyseadv(int argc, char* argv[])
     AdvancedAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
+    GuiUpdateAllViews();
+    return true;
+}
+
+bool cbInstrHeuranalyse(int argc, char* argv[])
+{
+    bool useDatabaseFunctions = false;
+    bool useDataPointers = true;
+    bool applyMarkers = true;
+
+    std::vector<char*> positional;
+    positional.push_back(argc > 0 ? argv[0] : nullptr);
+    for(int i = 1; i < argc; i++)
+    {
+        const char* arg = argv[i];
+        if(arg == nullptr || arg[0] == '\0')
+            continue;
+        if(arg[0] == '-')
+        {
+            if(!_stricmp(arg, "-dbfuncs") || !_stricmp(arg, "-db"))
+                useDatabaseFunctions = true;
+            else if(!_stricmp(arg, "-nopointers") || !_stricmp(arg, "-nodata"))
+                useDataPointers = false;
+            else if(!_stricmp(arg, "-nomark"))
+                applyMarkers = false;
+            else
+            {
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Unknown option \"%s\"!\n"), arg);
+                return false;
+            }
+        }
+        else
+            positional.push_back(argv[i]);
+    }
+
+    duint base = 0, size = 0;
+    if(!getAnalysisModule(int(positional.size()), positional.data(), base, size))
+        return false;
+
+    HeuristicsAnalysis analysis(base, size, useDatabaseFunctions, useDataPointers, applyMarkers);
+    analysis.Analyse();
+    if(applyMarkers)
+        analysis.SetMarkers();
     GuiUpdateAllViews();
     return true;
 }

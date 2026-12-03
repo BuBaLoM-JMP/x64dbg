@@ -187,6 +187,7 @@ set(X64DBG_STANDARD_TESTS
     bp_unloaded_module
     trace_cmd_condition
     database_callbacks
+    heuristics
 )
 
 foreach(test_name IN LISTS X64DBG_STANDARD_TESTS)
@@ -199,5 +200,20 @@ x64dbg_add_test(
 )
 
 x64dbg_add_membp_test()
+
+# Standalone unit tests for the heuristic disassembly engine. They do not need a
+# debuggee and can be run directly from bin/<arch>/tests/heuristics_core.exe.
+add_executable(heuristics_core
+    "${CMAKE_CURRENT_LIST_DIR}/heuristics_core/main.cpp"
+    "${PROJECT_SOURCE_DIR}/src/dbg/analysis/disasmheuristics.cpp"
+)
+x64dbg_apply_test_defaults(heuristics_core)
+target_include_directories(heuristics_core PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/dbg"
+    "${PROJECT_SOURCE_DIR}/src/dbg/analysis"
+)
+target_link_libraries(heuristics_core PRIVATE zydis_wrapper)
+x64dbg_set_output_dir(heuristics_core "${X64DBG_TEST_OUTPUT_DIR}")
+add_dependencies(x64dbg_tests heuristics_core)
 
 # random_dll intentionally remains excluded while its scaffold stays disabled.

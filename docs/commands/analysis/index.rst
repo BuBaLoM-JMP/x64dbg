@@ -14,6 +14,7 @@ This section contains commands that are used for analysis.
    analxrefs
    analrecur
    analadv
+   heuranalyse
    virtualmod
    symdownload
    symload
