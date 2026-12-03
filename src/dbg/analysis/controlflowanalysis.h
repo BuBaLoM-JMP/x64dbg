@@ -7,6 +7,7 @@
 #include "addrinfo.h"
 #include <functional>
 #include <unordered_set>
+#include <utility>
 
 class ControlFlowAnalysis : public Analysis
 {
@@ -45,6 +46,13 @@ private:
     };
 
     typedef std::unordered_set<duint> UintSet;
+    // Per-child parent list. Only the diagnostic/legacy path keeps this view; the
+    // default path groups the flat mEdges list instead.
+    typedef std::vector<duint> UintList;
+    // CFG edge (child, parent) as appended by BasicBlocks. Functions() groups
+    // them once into parent indices; mParentMap is only built for the diagnostic
+    // and legacy paths.
+    typedef std::pair<duint, duint> Edge;
 
     duint mModuleBase = 0;
 
@@ -80,19 +88,31 @@ private:
     UintSet mBlockStarts;
     UintSet mFunctionStarts;
     std::unordered_map<duint, BasicBlock> mBlocks; //start of block -> block
-    std::unordered_map<duint, UintSet> mParentMap; //start child -> parents
+    std::vector<Edge> mEdges; //child -> parent, appended in CFG discovery order
+    bool mBuildParentMap = false; //legacy/verify diagnostics need per-child lists
+    size_t mParentCount = 0; //distinct children with incoming edges (profiler counter)
+    std::unordered_map<duint, UintList> mParentMap; //start child -> parents (diagnostics only)
     std::unordered_map<duint, std::vector<duint>> mFunctions; //function start -> function block starts
     std::vector<Range> mFunctionRanges; //function start -> function range TODO: smarter stuff with overlapping ranges
 
     void BasicBlockStarts();
     void BasicBlocks();
     void Functions();
+    // Dense implementation of Functions(): same algorithm and iteration order,
+    // but blocks/edges are resolved once into flat arrays instead of walking the
+    // node-based hash maps on every edge.
+    void FunctionsDense();
+    // Historical implementation, kept for A/B measurements and the parity check
+    // (X64DBG_ANALYSIS_LEGACY_FUNCS / X64DBG_ANALYSIS_VERIFY_FUNCS).
+    void FunctionsLegacy(bool quiet = false);
+    // Runs both implementations and compares their complete output.
+    void VerifyFunctions();
     void FunctionRanges();
     void insertBlock(const BasicBlock & block);
     const BasicBlock* findBlock(duint start) const;
     void insertParent(duint child, duint parent);
-    const UintSet* findParents(duint child) const;
-    duint findFunctionStart(const BasicBlock* block, const UintSet* parents) const;
+    const UintList* findParents(duint child) const;
+    duint findFunctionStart(const BasicBlock* block, const UintList* parents) const;
     static String blockToString(const BasicBlock* block);
     duint getReferenceOperand() const;
 
