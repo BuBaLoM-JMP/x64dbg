@@ -386,6 +386,8 @@ AssembleDialog::AssembleDialog(QWidget* parent) :
     ui->plainTextEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     ui->plainTextEdit->setPlaceholderText(tr("mov rax, rbx\nmov qword ptr [rax], rcx\n..."));
     ui->pushButtonFix->setVisible(false);
+    ui->pushButtonOk->setToolTip(tr("Assemble the instructions (Ctrl+Enter)"));
+    ui->pushButtonCancel->setToolTip(tr("Cancel (Esc)"));
 
     connect(ui->pushButtonFix, SIGNAL(clicked()), this, SLOT(applySuggestionSlot()));
     connect(ui->checkBoxKeepSize, SIGNAL(toggled(bool)), this, SLOT(on_checkBoxKeepSize_toggled(bool)));
@@ -527,10 +529,36 @@ QString AssembleDialog::composeFixSuggestion(const QString & line, duint va)
     return QString();
 }
 
+duint AssembleDialog::originalSpanForLines(duint startVa, const QStringList & lines)
+{
+    // Walk the *original* instructions at startVa (one per typed line) and sum
+    // their sizes. This is the number of bytes the multi-line block replaces,
+    // so "Fill with NOP's"/"Keep Size" account for every line, not just the
+    // first one.
+    duint va = startVa;
+    duint total = 0;
+    for(const QString & rawLine : lines)
+    {
+        const QString line = normalizeInstructionLine(rawLine);
+        if(line.isEmpty() || line.startsWith(';') || line.startsWith(QStringLiteral("//")))
+            continue;
+        const int size = instructionSizeAt(va);
+        if(size <= 0)
+            break;
+        total += duint(size);
+        va += duint(size);
+    }
+    return total;
+}
+
 AssembleBlockResult AssembleDialog::assembleBlock(duint startVa, const QStringList & lines, duint originalSize)
 {
     AssembleBlockResult result;
-    result.originalSize = int(originalSize);
+    duint effectiveOriginalSize = originalSize;
+    const duint coveredSize = originalSpanForLines(startVa, lines);
+    if(coveredSize > effectiveOriginalSize)
+        effectiveOriginalSize = coveredSize;
+    result.originalSize = int(effectiveOriginalSize);
     duint va = startVa;
     result.lines.reserve(lines.size());
     for(const QString & rawLine : lines)
@@ -1033,6 +1061,27 @@ void AssembleDialog::completionHighlightedSlot(const QString & completion)
     ui->labelHint->setStyleSheet(QStringLiteral("color:#2266aa;"));
 }
 
+QString AssembleDialog::currentCompletion() const
+{
+    if(!mCompleter)
+        return QString();
+    QString completion = mCompleter->currentCompletion();
+    const QModelIndex index = mCompleter->popup()->currentIndex();
+    if(index.isValid())
+        completion = index.data().toString();
+    if(completion.isEmpty() && mCompleter->completionCount() > 0)
+        completion = mCompleter->completionModel()->index(0, 0).data().toString();
+    return completion;
+}
+
+void AssembleDialog::insertNewLine()
+{
+    hideCompleter();
+    // insertPlainText() replaces the selection just like a normal Enter does.
+    ui->plainTextEdit->insertPlainText(QStringLiteral("\n"));
+    ui->plainTextEdit->setFocus();
+}
+
 bool AssembleDialog::eventFilter(QObject* watched, QEvent* event)
 {
     if(mCompleter && mCompleter->popup() && watched == mCompleter->popup() && event->type() == QEvent::KeyPress)
@@ -1042,29 +1091,30 @@ bool AssembleDialog::eventFilter(QObject* watched, QEvent* event)
         {
         case Qt::Key_Return:
         case Qt::Key_Enter:
-        case Qt::Key_Tab:
         {
-            QString completion = mCompleter->currentCompletion();
-            const QModelIndex index = mCompleter->popup()->currentIndex();
-            if(index.isValid())
-                completion = index.data().toString();
-            if(completion.isEmpty() && mCompleter->completionCount() > 0)
-                completion = mCompleter->completionModel()->index(0, 0).data().toString();
-            // Completing to the text that is already typed does not add
-            // anything: let Enter apply the dialog instead of "eating" it.
-            if(keyEvent->key() != Qt::Key_Tab
-                    && !mCompletionPrefix.isEmpty()
-                    && completion.compare(mCompletionPrefix, Qt::CaseInsensitive) == 0
-                    && ui->pushButtonOk->isEnabled())
+            if(keyEvent->modifiers() & Qt::ControlModifier)
             {
                 hideCompleter();
-                accept();
+                if(ui->pushButtonOk->isEnabled())
+                    accept();
                 return true;
             }
-            if(completion.isEmpty())
-                hideCompleter();
-            else
+            const QString completion = currentCompletion();
+            const bool addsText = !completion.isEmpty()
+                                  && completion.compare(mCompletionPrefix, Qt::CaseInsensitive) != 0;
+            if(addsText)
                 insertCompletion(completion);
+            else
+                insertNewLine(); // Enter in the editor always starts a new line
+            return true;
+        }
+        case Qt::Key_Tab:
+        {
+            const QString completion = currentCompletion();
+            if(!completion.isEmpty())
+                insertCompletion(completion);
+            else
+                hideCompleter();
             return true;
         }
         case Qt::Key_Escape:
@@ -1086,18 +1136,30 @@ bool AssembleDialog::eventFilter(QObject* watched, QEvent* event)
             {
             case Qt::Key_Return:
             case Qt::Key_Enter:
+            {
+                if(keyEvent->modifiers() & Qt::ControlModifier)
+                {
+                    hideCompleter();
+                    if(ui->pushButtonOk->isEnabled())
+                        accept();
+                    return true;
+                }
+                const QString completion = currentCompletion();
+                const bool addsText = !completion.isEmpty()
+                                      && completion.compare(mCompletionPrefix, Qt::CaseInsensitive) != 0;
+                if(addsText)
+                    insertCompletion(completion);
+                else
+                    insertNewLine();
+                return true;
+            }
             case Qt::Key_Tab:
             {
-                QString completion = mCompleter->currentCompletion();
-                const QModelIndex index = mCompleter->popup()->currentIndex();
-                if(index.isValid())
-                    completion = index.data().toString();
-                if(completion.isEmpty() && mCompleter->completionCount() > 0)
-                    completion = mCompleter->completionModel()->index(0, 0).data().toString();
-                if(completion.isEmpty())
-                    hideCompleter();
-                else
+                const QString completion = currentCompletion();
+                if(!completion.isEmpty())
                     insertCompletion(completion);
+                else
+                    hideCompleter();
                 return true;
             }
             case Qt::Key_Escape:
@@ -1113,12 +1175,29 @@ bool AssembleDialog::eventFilter(QObject* watched, QEvent* event)
                 break;
             }
         }
-        else if(keyEvent->key() == Qt::Key_Left || keyEvent->key() == Qt::Key_Right
-                || keyEvent->key() == Qt::Key_Up || keyEvent->key() == Qt::Key_Down
-                || keyEvent->key() == Qt::Key_Home || keyEvent->key() == Qt::Key_End
-                || keyEvent->key() == Qt::Key_PageUp || keyEvent->key() == Qt::Key_PageDown)
+        else
         {
-            hideCompleter();
+            // Down at the end of the last line creates the next line, so the
+            // cursor can be moved "one line below" without knowing about Enter.
+            if(keyEvent->key() == Qt::Key_Down
+                    && !(keyEvent->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier)))
+            {
+                const QTextCursor cursor = ui->plainTextEdit->textCursor();
+                if(!cursor.hasSelection()
+                        && cursor.position() == ui->plainTextEdit->toPlainText().size()
+                        && !cursor.block().text().trimmed().isEmpty())
+                {
+                    insertNewLine();
+                    return true;
+                }
+            }
+            if(keyEvent->key() == Qt::Key_Left || keyEvent->key() == Qt::Key_Right
+                    || keyEvent->key() == Qt::Key_Up || keyEvent->key() == Qt::Key_Down
+                    || keyEvent->key() == Qt::Key_Home || keyEvent->key() == Qt::Key_End
+                    || keyEvent->key() == Qt::Key_PageUp || keyEvent->key() == Qt::Key_PageDown)
+            {
+                hideCompleter();
+            }
         }
 
         if(keyEvent->key() == Qt::Key_Space && (keyEvent->modifiers() & Qt::ControlModifier))
@@ -1128,11 +1207,15 @@ bool AssembleDialog::eventFilter(QObject* watched, QEvent* event)
         }
         if(keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter)
         {
-            if(keyEvent->modifiers() & Qt::ShiftModifier)
-                return false; // default behavior: insert a new line
-            if(ui->pushButtonOk->isEnabled())
-                accept();
-            return true;
+            if(keyEvent->modifiers() & Qt::ControlModifier)
+            {
+                if(ui->pushButtonOk->isEnabled())
+                    accept();
+                return true;
+            }
+            // Plain Enter (and Shift+Enter) behaves like a normal multi-line
+            // editor: insert a new line instead of applying the dialog.
+            return false;
         }
     }
     else if(watched == ui->plainTextEdit->viewport() && event->type() == QEvent::ToolTip)
@@ -1163,7 +1246,7 @@ bool AssembleDialog::eventFilter(QObject* watched, QEvent* event)
 void AssembleDialog::updateHintLabel()
 {
     const int count = instructionLineCount();
-    QString text = tr("Enter = apply | Shift+Enter = new line | Ctrl+Space = suggestions");
+    QString text = tr("Enter = new line | Ctrl+Enter = assemble | Ctrl+Space = suggestions");
     if(count > 1)
         text = tr("%1 instructions: ").arg(count) + text;
     ui->labelHint->setText(text);

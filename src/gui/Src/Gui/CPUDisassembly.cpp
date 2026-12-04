@@ -990,15 +990,15 @@ void CPUDisassembly::assembleSlot()
             }
 
             const AssembleBlockResult block = AssembleDialog::assembleBlock(va, lines, blockSize);
-            const bool keepSizeExceeded = assembleDialog.bKeepSizeChecked && block.totalSize > int(blockSize);
+            const bool keepSizeExceeded = assembleDialog.bKeepSizeChecked && block.totalSize > block.originalSize;
             if(block.errorCount > 0 || keepSizeExceeded)
             {
                 QString message;
                 if(keepSizeExceeded)
                 {
-                    message = tr("The new instructions are %1 byte(s) bigger than the selected %2 byte(s).\n"
+                    message = tr("The new instructions are %1 byte(s) bigger than the replaced %2 byte(s).\n"
                                  "Uncheck \"Keep Size\" or select a bigger range.")
-                              .arg(block.totalSize - int(blockSize)).arg(blockSize);
+                              .arg(block.totalSize - block.originalSize).arg(block.originalSize);
                 }
                 else
                 {
@@ -1054,10 +1054,11 @@ void CPUDisassembly::assembleSlot()
             }
 
             // "Fill with NOP's": keep the size of the replaced block by
-            // padding its tail with NOPs.
-            if(assembleDialog.bFillWithNopsChecked && block.totalSize < int(blockSize))
+            // padding its tail with NOPs. block.originalSize is the sum of the
+            // original instructions covered by *all* typed lines.
+            if(assembleDialog.bFillWithNopsChecked && block.totalSize < block.originalSize)
             {
-                const int nopCount = int(blockSize) - block.totalSize;
+                const int nopCount = block.originalSize - block.totalSize;
                 QByteArray nops(nopCount, 0x90);
                 if(DbgFunctions()->MemPatch(va + block.totalSize, reinterpret_cast<const unsigned char*>(nops.constData()), nops.size()))
                     changed = true;
@@ -1068,9 +1069,9 @@ void CPUDisassembly::assembleSlot()
             // Select the first instruction after the patched block.
             duint nextOffset = duint(block.totalSize);
             if(assembleDialog.bFillWithNopsChecked)
-                nextOffset = qMax(nextOffset, blockSize);
+                nextOffset = qMax(nextOffset, duint(block.originalSize));
             if(assembleDialog.bKeepSizeChecked)
-                nextOffset = blockSize;
+                nextOffset = duint(block.originalSize);
             duint nextRva = duint(rva) + nextOffset;
             if(mMemPage && mMemPage->getSize() > 0)
                 nextRva = qMin(nextRva, duint(mMemPage->getSize() - 1));
