@@ -60,7 +60,7 @@
         </sizepolicy>
        </property>
        <property name="text">
-        <string>Enter = apply | Shift+Enter = new line | Ctrl+Space = suggestions</string>
+        <string>Enter = new line | Ctrl+Enter = assemble | Ctrl+Space = suggestions</string>
        </property>
        <property name="textFormat">
         <enum>Qt::PlainText</enum>
