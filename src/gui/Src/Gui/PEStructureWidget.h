@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QColor>
 #include <QSet>
+#include <QStringList>
 
 #include "Imports.h"
 #include "PEStructure.h"
@@ -57,9 +58,13 @@ public slots:
     void colorsUpdatedSlot();
     void fontsUpdatedSlot();
     void dbgStateChangedSlot(DBGSTATE state);
+    void filterChangedSlot();    //the search text / search mode changed
+    void focusFilterSlot();      //Ctrl+F: jump into the search field
+    void clearFilterSlot();      //Escape / "clear": show the whole structure again
 
 protected:
     void showEvent(QShowEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void itemDoubleClickedSlot(QTreeWidgetItem* item, int column);
@@ -106,6 +111,13 @@ private:
     void updateControls();
     void resetTree();
 
+    //Search / filter over the parsed structure: matches field names and comments
+    //(and, optionally, values, offsets, addresses and sizes).
+    void applyFilter();
+    bool itemMatchesFilter(const QTreeWidgetItem* item) const;
+    void revealItem(QTreeWidgetItem* item);
+    QStringList filterTerms() const;
+
     FieldRef fieldFromItem(QTreeWidgetItem* item) const;
     bool editField(const FieldRef & field);
     bool writeField(const FieldRef & field, const QByteArray & bytes);
@@ -117,6 +129,9 @@ private:
     QPushButton* mRefreshButton = nullptr;
     QCheckBox* mAutoParseCheckBox = nullptr;
     QLabel* mSummaryLabel = nullptr;
+    QLineEdit* mFilterEdit = nullptr;
+    QCheckBox* mFilterValuesCheckBox = nullptr;
+    QLabel* mFilterStatusLabel = nullptr;
     QTreeWidget* mTree = nullptr;
     QMenu* mFieldMenu = nullptr;
     QAction* mEditAction = nullptr;
@@ -130,6 +145,9 @@ private:
     bool mFirstShow = true;
     int mLastRegionNumber = 0;
     bool mAutoParseFromRegion = true;
+    bool mFilterActive = false;
+    int mFilterMatches = 0;   //fields shown while the filter is active
+    int mFilterTotal = 0;     //fields in the whole structure
 
     QSet<duint> mEditedFields; //fields written by the user (highlighted in the tree)
     QColor mTextColor;
