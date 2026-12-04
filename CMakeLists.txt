@@ -740,6 +740,8 @@ set(gui_SOURCES
 	"src/gui/Src/Gui/RichTextItemDelegate.h"
 	"src/gui/Src/Gui/SEHChainView.cpp"
 	"src/gui/Src/Gui/SEHChainView.h"
+	"src/gui/Src/Gui/ScriptEditor.cpp"
+	"src/gui/Src/Gui/ScriptEditor.h"
 	"src/gui/Src/Gui/ScriptView.cpp"
 	"src/gui/Src/Gui/ScriptView.h"
 	"src/gui/Src/Gui/SelectFields.cpp"
