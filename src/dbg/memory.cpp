@@ -961,20 +961,12 @@ bool MemFindInPage(const SimplePage & page, duint startoffset, const std::vector
     if(!MemRead(page.address, data(), data.size()))
         return false;
 
-    duint maxFind = maxresults;
-    duint foundCount = results.size();
-    duint i = 0;
-    duint findSize = data.size() - startoffset;
-    while(foundCount < maxFind)
-    {
-        duint foundoffset = patternfind(data() + startoffset + i, findSize - i, pattern);
-        if(foundoffset == -1)
-            break;
-        i += foundoffset + 1;
-        duint result = page.address + startoffset + i - 1;
-        results.push_back(result);
-        foundCount++;
-    }
+    const duint findSize = data.size() - startoffset;
+    const duint remaining = maxresults - results.size();
+    std::vector<size_t> offsets;
+    patternfindAll(data() + startoffset, findSize, pattern, offsets, remaining);
+    for(size_t offset : offsets)
+        results.push_back(page.address + startoffset + offset);
     return true;
 }
 
