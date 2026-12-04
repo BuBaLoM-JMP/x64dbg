@@ -19,6 +19,7 @@ class LogView;
 class SymbolView;
 class BreakpointsView;
 class ScriptView;
+class ScriptEditor;
 class ReferenceManager;
 class ThreadView;
 class PatchDialog;
@@ -71,6 +72,7 @@ public slots:
     void navigateToAddress(duint va);
     void displayLogWidget();
     void displayScriptWidget();
+    void displayScriptEditorWidget();
     void displayAboutWidget();
     void execTocnd();
     void execTicnd();
@@ -172,6 +174,7 @@ private:
     SourceViewerManager* mSourceViewManager;
     BreakpointsView* mBreakpointsView;
     ScriptView* mScriptView;
+    ScriptEditor* mScriptEditor;
     ReferenceManager* mReferenceManager;
     ThreadView* mThreadView;
     PatchDialog* mPatchDialog;

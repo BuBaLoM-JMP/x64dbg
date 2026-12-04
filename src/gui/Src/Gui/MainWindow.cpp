@@ -31,6 +31,7 @@
 #include "SymbolView.h"
 #include "BreakpointsView.h"
 #include "ScriptView.h"
+#include "ScriptEditor.h"
 #include "ReferenceManager.h"
 #include "ThreadView.h"
 #include "PatchDialog.h"
@@ -207,6 +208,12 @@ MainWindow::MainWindow(QWidget* parent)
     mScriptView->setWindowIcon(DIcon("script-code"));
     mScriptView->hide();
 
+    // Script editor
+    mScriptEditor = new ScriptEditor();
+    mScriptEditor->setWindowTitle(tr("Script Editor"));
+    mScriptEditor->setWindowIcon(DIcon("script-code"));
+    mScriptEditor->hide();
+
     // CPU view
     mCpuWidget = new CPUWidget(Bridge::getArchitecture());
     mCpuWidget->setWindowTitle(tr("CPU"));
@@ -256,6 +263,7 @@ MainWindow::MainWindow(QWidget* parent)
     mWidgetList.push_back(WidgetInfo(mCallStackView, "CallStackTab"));
     mWidgetList.push_back(WidgetInfo(mSEHChainView, "SEHTab"));
     mWidgetList.push_back(WidgetInfo(mScriptView, "ScriptTab"));
+    mWidgetList.push_back(WidgetInfo(mScriptEditor, "ScriptEditorTab"));
     mWidgetList.push_back(WidgetInfo(mSymbolView, "SymbolsTab"));
     mWidgetList.push_back(WidgetInfo(mSourceViewManager, "SourceTab"));
     mWidgetList.push_back(WidgetInfo(mReferenceManager, "ReferencesTab"));
@@ -320,6 +328,7 @@ MainWindow::MainWindow(QWidget* parent)
     makeCommandAction(ui->actionInstrUndo, "InstrUndo");
     makeCommandAction(ui->actionSkipNextInstruction, "skip");
     connect(ui->actionScript, SIGNAL(triggered()), this, SLOT(displayScriptWidget()));
+    connect(ui->actionScriptEditor, SIGNAL(triggered()), this, SLOT(displayScriptEditorWidget()));
     connect(ui->actionRunSelection, SIGNAL(triggered()), this, SLOT(runSelection()));
     connect(ui->actionRunExpression, SIGNAL(triggered(bool)), this, SLOT(runExpression()));
     makeCommandAction(ui->actionHideDebugger, "hide");
@@ -794,6 +803,13 @@ void MainWindow::setupLanguagesMenu2()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    // Do not lose an unsaved script in the editor when the app is closed.
+    if(mScriptEditor && !mScriptEditor->requestClose())
+    {
+        event->ignore();
+        return;
+    }
+
     if(DbgIsDebugging())
     {
         duint detachOnExit = 0;
@@ -1137,6 +1153,7 @@ void MainWindow::refreshShortcuts()
     setGlobalShortcut(ui->actionCallStack, ConfigShortcut("ViewCallStack"));
     setGlobalShortcut(ui->actionSEHChain, ConfigShortcut("ViewSEHChain"));
     setGlobalShortcut(ui->actionScript, ConfigShortcut("ViewScript"));
+    setGlobalShortcut(ui->actionScriptEditor, ConfigShortcut("ViewScriptEditor"));
     setGlobalShortcut(ui->actionSymbolInfo, ConfigShortcut("ViewSymbolInfo"));
     setGlobalShortcut(ui->actionModules, ConfigShortcut("ViewModules"));
     setGlobalShortcut(ui->actionSource, ConfigShortcut("ViewSource"));
@@ -1366,6 +1383,11 @@ void MainWindow::displayLogWidget()
 void MainWindow::displayScriptWidget()
 {
     showQWidgetTab(mScriptView);
+}
+
+void MainWindow::displayScriptEditorWidget()
+{
+    showQWidgetTab(mScriptEditor);
 }
 
 void MainWindow::displayAboutWidget()

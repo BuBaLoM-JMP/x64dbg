@@ -83,6 +83,7 @@
     <addaction name="actionCallStack"/>
     <addaction name="actionSEHChain"/>
     <addaction name="actionScript"/>
+    <addaction name="actionScriptEditor"/>
     <addaction name="actionSymbolInfo"/>
     <addaction name="actionModules"/>
     <addaction name="actionSource"/>
@@ -558,6 +559,21 @@
    </property>
    <property name="statusTip">
     <string>Show the Script tab.</string>
+   </property>
+  </action>
+  <action name="actionScriptEditor">
+   <property name="icon">
+    <iconset theme="script-code" resource="../../resource.qrc">
+     <normaloff>:/Default/icons/script-code.png</normaloff>:/Default/icons/script-code.png</iconset>
+   </property>
+   <property name="text">
+    <string>Script &amp;Editor</string>
+   </property>
+   <property name="toolTip">
+    <string>Script Editor</string>
+   </property>
+   <property name="statusTip">
+    <string>Show the Script Editor tab.</string>
    </property>
   </action>
   <action name="actionRunSelection">
