@@ -127,5 +127,8 @@ private:
     bool isCompletionVisible() const;
     void hideCompleter();
     void insertCompletion(const QString & completion);
+    QString currentCompletion() const;
+    void insertNewLine();
+    static duint originalSpanForLines(duint startVa, const QStringList & lines);
     int instructionLineCount() const;
 };
