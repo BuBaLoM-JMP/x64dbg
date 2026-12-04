@@ -100,11 +100,52 @@ live debuggee memory and against a file in a test harness.
 - Text is normalised on apply: extra spaces, space after comma, `0X` -> `0x`, `dwordptr` ->
   `dword ptr`, comments removed.
 
+## Memory mask search
+
+- `patternfind` now prepares each pattern once in a stack buffer (no allocation on the hot path),
+  scans 16 candidate offsets per iteration with SSE2 comparing two anchor bytes, then verifies
+  candidates against the 16-byte masked pattern. AVX2 was tried and benchmarked, but rejected:
+  without `/arch:AVX2`, MSVC emitted `vzeroupper` in the loop and spilled constants, making it
+  slower than SSE2.
+- Cache-resident data reached 2.0–2.8× throughput (16-byte literal 19.8 → 49.2 GB/s;
+  `48 8B ?? ?? ?? ?? 89` 17.1 → 47.2 GB/s); 16 MB scans reached 2.1–2.8×, while 64 MB
+  scans are DRAM-limited at 1.4–1.5×. One-byte patterns retain the existing `std::find` path.
+- The implementation matched the baseline for 3.3 million randomized and fixed differential cases,
+  including nibble masks, oversized and wildcard-only patterns, unaligned reads and buffers ending
+  at a `PAGE_NOACCESS` guard page. An x86 build was separately exercised.
+- Find-all callers (`findall`, `findallmem`, page-wise memory scanning) now reuse the compiled
+  pattern through `patternfindAll` instead of re-preparing it for every occurrence: 1.04–1.08× on
+  16 MB with 256 matches, with address sets identical to the previous per-match loop (verified on
+  1.4 million differential cases, including the result cap and overlapping matches).
+- A `patternfind` regression test checks literals, `??`, nibble masks, selecting a later match by
+  its tail, nonzero search offsets, absent patterns, patterns longer than the readable range, and
+  `findall` result counts for overlapping and masked occurrences.
+
+## Script editor and engine
+
+- A separate **View → Script Editor** tab provides New/Open/Save/Save As/Run, a filename and
+  unsaved marker, line numbers, syntax coloring for commands, labels, strings and `//` / `;`
+  comments, and completion while typing or with `Ctrl+Space`. `Up`/`Down` navigate suggestions;
+  `Enter`/`Tab` accept; `Esc` closes the list.
+- File encodings are retained when saving: UTF-8 with or without BOM, UTF-16 LE/BE and ANSI.
+  Line endings are retained as well: a CRLF file is written back with CRLF, an LF file keeps LF,
+  and new documents use CRLF as native Windows script files do. A 5 MB script opens in about two
+  seconds without freezing the UI; syntax coloring is skipped for files larger than 1 MB. Closing
+  with unsaved changes asks to Save, Cancel or Discard; Run saves modified content first.
+- Label indexing now uses `unordered_map`, making duplicate checks and runtime label lookup O(1).
+  A cached next-executable-line table makes stepping past comments/labels O(1), and the file parser
+  splits input in one pass with reserved capacity.
+- Temporary profiling was used during development and removed from the shipped code. Release x64
+  headless measurements (5-run medians, startup-subtracted): a 20,000-label load went from 1.79 s
+  to below measurement noise; 20,000 label jumps from 4.15 s to 6.8 ms; a 30,000-iteration loop
+  with 1,000 labels from 1.45 s to 0.89 s; loading a flat 10 MB script from 123 ms to 102 ms.
+
 ## Verification
 
 - `BUILD_AND_TESTS_PASSED` for a CMake + Ninja x64 Release build of `exe`, `headless` and
-  `x64dbg_tests`; 85/85 headless tests pass. The build was done after the branch was rebased onto
-  upstream `development` (`09fb6dc`), so it covers the current upstream engine as well.
+  `x64dbg_tests`; 87/87 headless tests pass. New coverage includes `patternfind` and
+  `script_run_exit/branching`. The build was done after the branch was rebased onto upstream
+  `development` (`09fb6dc`), so it covers the current upstream engine as well.
 - The fork was first verified on a distribution built from the same GUI sources before that
   rebase (the rebase added only upstream commits and touched no file this fork modifies):
   two UI acceptance scripts, each with `=== failures: 0 ===`, exercised the assembler (popup,
@@ -113,6 +154,11 @@ live debuggee memory and against a file in a test harness.
 - Analysis and database changes were checked for parity against the unmodified implementation:
   function list comparison, and upstream reading the fork's `.dd64` and reproducing all tables.
 - The PE parser was compared field-by-field with `dumpbin /headers` for PE32 and PE32+ samples.
+- The Script Editor UI was automated through tab navigation, text entry, syntax-highlighting edge
+  cases, keyboard and mouse completion, Save/Save As/Open/Run, line-ending preservation (CRLF stays
+  CRLF, LF stays LF), BOM handling, 40 tab switches, resizing, a 5 MB document and the unsaved-close
+  prompt; all harness checks pass (10_editor 45/45, 11_files 35/35, 12_run 25/25, 13_robust 22/22,
+  14_bigfile 8/8, 15_final 11/11).
 
 ## Known limitations
 
@@ -125,6 +171,11 @@ live debuggee memory and against a file in a test harness.
 - Memory regions live in the GUI process and are not saved into the `.dd64`; they disappear when
   x64dbg exits.
 - `did you mean` covers one-edit mnemonic typos only; operand typos are not guessed.
+- Pattern verification beyond 16 bytes falls back to scalar checks (32-byte literal scans reach
+  about 2.0–2.2×); on very small buffers (≤512 bytes), 32-byte pattern preparation can outweigh
+  the search (about 0.92× in the measured case).
+- Syntax highlighting is disabled above 1 MB to avoid UI stalls; the editor's completion command
+  vocabulary is static and should be kept synchronized with `src/dbg/script_commands.txt`.
 - The x86 build of the GUI needs an x86 Qt kit; building it with the x64 kit fails at link time
   with LNK4272. That is an environment issue, not a code issue.
 
