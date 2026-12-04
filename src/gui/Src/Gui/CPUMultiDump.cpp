@@ -6,6 +6,7 @@
 #include "StructWidget.h"
 #include "PEStructureWidget.h"
 #include "Bridge.h"
+#include "StringUtil.h"
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QTabBar>
@@ -329,7 +330,24 @@ void CPUMultiDump::parseCurrentDumpAsPeSlot()
         return;
 
     //The dump holds an RVA internally; convert it to the address the user sees.
-    mPeWidget->parseAt(dump->rvaToVa(dump->getTableOffsetRva()));
+    const duint va = dump->rvaToVa(dump->getTableOffsetRva());
+    if(mPeWidget->parseAt(va))
+        return;
+
+    //The dump is usually scrolled somewhere inside the image (code, data, stack...) and
+    //not to its header. If that address belongs to a loaded module, parse the module base
+    //instead - that is what the user means by "show me the PE structure of this dump".
+    duint moduleBase = 0;
+    if(DbgFunctions()->ModBaseFromAddr)
+        moduleBase = DbgFunctions()->ModBaseFromAddr(va);
+    if(!moduleBase || moduleBase == va)
+        return;
+    if(!mPeWidget->parseAt(moduleBase))
+        return;
+
+    Bridge::getBridge()->addMsgToStatusBar(tr("PE structures: %1 is not a PE header, parsed the base of the "
+                                            "current module (%2) instead.")
+                                           .arg(ToPtrString(va), ToPtrString(moduleBase)));
 }
 
 void CPUMultiDump::parseAddressAsPeSlot(duint va)

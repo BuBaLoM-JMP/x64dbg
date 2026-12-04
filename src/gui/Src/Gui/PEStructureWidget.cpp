@@ -15,12 +15,15 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QShortcut>
 #include <QTextStream>
 #include <QTimer>
 #include <QTreeWidget>
@@ -37,6 +40,7 @@ constexpr int RoleSize = Qt::UserRole + 1;         //quint32 size in bytes
 constexpr int RoleIsField = Qt::UserRole + 2;      //int: 1 for a field, 0 for a structure
 constexpr int RoleValue = Qt::UserRole + 3;        //qulonglong raw value
 constexpr int RoleAddress = Qt::UserRole + 4;      //qulonglong absolute address
+constexpr int RoleDefaultExpanded = Qt::UserRole + 5; //bool: expansion state to restore
 
 QString hexPad(quint64 value, int width)
 {
@@ -146,6 +150,32 @@ PEStructureWidget::PEStructureWidget(QWidget* parent)
     mSummaryLabel->setText(tr("Select a region in the dump (Alt+Left click) or enter a PE image base and press Parse."));
     mainLayout->addWidget(mSummaryLabel);
 
+    //Search row: filters the tree by field name / comment (and optionally by value/address).
+    auto searchLayout = new QHBoxLayout();
+    searchLayout->setContentsMargins(0, 0, 0, 0);
+    searchLayout->setSpacing(4);
+
+    auto searchLabel = new QLabel(tr("Find:"), this);
+    mFilterEdit = new QLineEdit(this);
+    mFilterEdit->setPlaceholderText(tr("field or comment, e.g. EntryPoint, section, timestamp (Ctrl+F)"));
+    mFilterEdit->setToolTip(tr("Show only fields whose name or comment contains the text.\n"
+                               "Several words are combined with AND. Esc clears the filter."));
+    mFilterEdit->setClearButtonEnabled(true);
+    mFilterEdit->setMinimumWidth(220);
+    mFilterEdit->installEventFilter(this);
+
+    mFilterValuesCheckBox = new QCheckBox(tr("values && addresses"), this);
+    mFilterValuesCheckBox->setToolTip(tr("Also search in the Value, Offset, Address and Size columns"));
+
+    mFilterStatusLabel = new QLabel(this);
+    mFilterStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    searchLayout->addWidget(searchLabel);
+    searchLayout->addWidget(mFilterEdit, 1);
+    searchLayout->addWidget(mFilterValuesCheckBox);
+    searchLayout->addWidget(mFilterStatusLabel);
+    mainLayout->addLayout(searchLayout);
+
     mTree = new QTreeWidget(this);
     mTree->setColumnCount(ColCount);
     QStringList headers;
@@ -176,6 +206,7 @@ PEStructureWidget::PEStructureWidget(QWidget* parent)
     mFieldMenu->addSeparator();
     mCopyValueAction = mFieldMenu->addAction(DIcon("copy"), tr("Copy &value"), this, SLOT(copyValueSlot()));
     mCopyCommentAction = mFieldMenu->addAction(tr("Copy &comment"), this, SLOT(copyCommentSlot()));
+    mFieldMenu->addAction(tr("Filter by this &field"), this, SLOT(focusFilterSlot()));
     mFieldMenu->addSeparator();
     mFieldMenu->addAction(tr("Copy PE &report"), this, SLOT(copyReportSlot()));
     mFieldMenu->addAction(tr("&Save PE report..."), this, SLOT(saveReportSlot()));
@@ -186,6 +217,17 @@ PEStructureWidget::PEStructureWidget(QWidget* parent)
     connect(mRefreshButton, &QPushButton::clicked, this, &PEStructureWidget::refreshSlot);
     connect(mTree, &QTreeWidget::itemDoubleClicked, this, &PEStructureWidget::itemDoubleClickedSlot);
     connect(mTree, &QTreeWidget::customContextMenuRequested, this, &PEStructureWidget::contextMenuSlot);
+    connect(mFilterEdit, &QLineEdit::textChanged, this, &PEStructureWidget::filterChangedSlot);
+    connect(mFilterValuesCheckBox, &QCheckBox::toggled, this, &PEStructureWidget::filterChangedSlot);
+
+    //Ctrl+F focuses the search field, Escape (handled in eventFilter) clears it.
+    auto findShortcut = new QShortcut(QKeySequence::Find, this);
+    findShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(findShortcut, &QShortcut::activated, this, &PEStructureWidget::focusFilterSlot);
+    auto escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), mTree);
+    escapeShortcut->setContext(Qt::WidgetShortcut);
+    connect(escapeShortcut, &QShortcut::activated, this, &PEStructureWidget::clearFilterSlot);
+
     connect(Config(), SIGNAL(colorsUpdated()), this, SLOT(colorsUpdatedSlot()));
     connect(Config(), SIGNAL(fontsUpdated()), this, SLOT(fontsUpdatedSlot()));
     connect(MemoryRegionManager::instance(), SIGNAL(changed()), this, SLOT(regionsChangedSlot()));
@@ -208,6 +250,22 @@ void PEStructureWidget::showEvent(QShowEvent* event)
         mFirstShow = false;
         emit requestDumpAddress();
     }
+}
+
+bool PEStructureWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    //Escape inside the search field clears the filter and returns to the tree.
+    if(watched == mFilterEdit && event->type() == QEvent::KeyPress)
+    {
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        if(keyEvent->key() == Qt::Key_Escape)
+        {
+            clearFilterSlot();
+            mTree->setFocus();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void PEStructureWidget::colorsUpdatedSlot()
@@ -345,6 +403,10 @@ void PEStructureWidget::updateControls()
 void PEStructureWidget::resetTree()
 {
     mTree->clear();
+    mFilterMatches = 0;
+    mFilterTotal = 0;
+    if(mFilterStatusLabel)
+        mFilterStatusLabel->clear();
 }
 
 void PEStructureWidget::updateSummary(const pe::Image & image)
@@ -391,6 +453,182 @@ void PEStructureWidget::buildTree(const pe::Image & image)
     for(const pe::Node & node : image.nodes)
         addNodeItem(nullptr, node);
     mTree->setUpdatesEnabled(true);
+
+    //Keep an active search when the structure is re-parsed (e.g. after an edit).
+    applyFilter();
+}
+
+void PEStructureWidget::filterChangedSlot()
+{
+    applyFilter();
+}
+
+void PEStructureWidget::focusFilterSlot()
+{
+    //If a row is selected, start the search from its name (that is usually what the
+    //user wants: "show me everything about this field").
+    const FieldRef field = fieldFromItem(mTree->currentItem());
+    if(field.valid && mFilterEdit->text().trimmed().isEmpty())
+        mFilterEdit->setText(field.name);
+
+    mFilterEdit->setFocus();
+    mFilterEdit->selectAll();
+}
+
+void PEStructureWidget::clearFilterSlot()
+{
+    if(mFilterEdit->text().isEmpty() && !mFilterActive)
+        return;
+    mFilterEdit->clear();
+    applyFilter();
+}
+
+QStringList PEStructureWidget::filterTerms() const
+{
+    const QString text = mFilterEdit->text().trimmed();
+    if(text.isEmpty())
+        return QStringList();
+    return text.split(QRegularExpression("[\\s,]+"), Qt::SkipEmptyParts);
+}
+
+bool PEStructureWidget::itemMatchesFilter(const QTreeWidgetItem* item) const
+{
+    const QStringList terms = filterTerms();
+    if(terms.isEmpty())
+        return true;
+
+    //Field name and comment are always searched; the numeric columns only on request.
+    QStringList haystack;
+    haystack << item->text(ColField) << item->text(ColComment);
+    if(mFilterValuesCheckBox->isChecked())
+    {
+        haystack << item->text(ColValue) << item->text(ColOffset)
+                 << item->text(ColAddress) << item->text(ColSize);
+    }
+
+    for(const QString & term : terms)
+    {
+        bool found = false;
+        for(const QString & text : haystack)
+        {
+            if(text.contains(term, Qt::CaseInsensitive))
+            {
+                found = true;
+                break;
+            }
+        }
+        if(!found) //all words must match somewhere in the row
+            return false;
+    }
+    return true;
+}
+
+void PEStructureWidget::revealItem(QTreeWidgetItem* item)
+{
+    if(!item)
+        return;
+    for(QTreeWidgetItem* parent = item->parent(); parent; parent = parent->parent())
+        parent->setExpanded(true);
+    mTree->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+    mTree->setCurrentItem(item);
+}
+
+void PEStructureWidget::applyFilter()
+{
+    if(!mTree)
+        return;
+
+    mFilterActive = !filterTerms().isEmpty();
+    mFilterMatches = 0;
+    mFilterTotal = 0;
+
+    mTree->setUpdatesEnabled(false);
+
+    //Bottom-up walk: a structure node stays visible when it matches itself or when at
+    //least one of its children is visible, so the tree keeps its shape around the hits.
+    std::function<bool(QTreeWidgetItem*)> visit = [&](QTreeWidgetItem* item) -> bool
+    {
+        const bool isField = item->data(ColField, RoleIsField).toInt() == 1;
+        if(isField)
+            mFilterTotal++;
+
+        bool childVisible = false;
+        for(int i = 0; i < item->childCount(); i++)
+        {
+            if(visit(item->child(i)))
+                childVisible = true;
+        }
+
+        bool visible = false;
+        if(!mFilterActive)
+            visible = true;
+        else if(isField)
+            visible = itemMatchesFilter(item);
+        else
+            visible = childVisible || itemMatchesFilter(item);
+
+        item->setHidden(!visible);
+        if(isField && visible && mFilterActive)
+            mFilterMatches++;
+
+        //While searching, open the branches that lead to a hit; when the search is
+        //cleared, restore the expansion state the structure was built with.
+        if(mFilterActive)
+        {
+            if(!isField && childVisible)
+                item->setExpanded(true);
+        }
+        else if(!isField)
+            item->setExpanded(item->data(ColField, RoleDefaultExpanded).toBool());
+
+        return visible;
+    };
+
+    bool firstMatchSet = false;
+    for(int i = 0; i < mTree->topLevelItemCount(); i++)
+    {
+        auto* item = mTree->topLevelItem(i);
+        visit(item);
+
+        if(mFilterActive && !firstMatchSet)
+        {
+            //Find the first visible field to select it, so "Enter"/"Edit value" works at once.
+            std::function<QTreeWidgetItem*(QTreeWidgetItem*)> firstVisibleField =
+                [&](QTreeWidgetItem* node) -> QTreeWidgetItem*
+            {
+                if(node->isHidden())
+                    return nullptr;
+                if(node->data(ColField, RoleIsField).toInt() == 1)
+                    return node;
+                for(int i = 0; i < node->childCount(); i++)
+                {
+                    if(auto* found = firstVisibleField(node->child(i)))
+                        return found;
+                }
+                return nullptr;
+            };
+            if(auto* found = firstVisibleField(item))
+            {
+                firstMatchSet = true;
+                mTree->scrollToItem(found, QAbstractItemView::PositionAtCenter);
+                mTree->setCurrentItem(found);
+            }
+        }
+    }
+
+    mTree->setUpdatesEnabled(true);
+
+    if(mFilterActive)
+    {
+        if(mFilterMatches == 0)
+            mFilterStatusLabel->setText(tr("<span style=\"color:#c0392b\">no match</span> (%1 fields searched)").arg(mFilterTotal));
+        else
+            mFilterStatusLabel->setText(tr("<b>%1</b> of %2 field(s)").arg(mFilterMatches).arg(mFilterTotal));
+    }
+    else
+    {
+        mFilterStatusLabel->setText(tr("%1 field(s)").arg(mFilterTotal));
+    }
 }
 
 QTreeWidgetItem* PEStructureWidget::addNodeItem(QTreeWidgetItem* parent, const pe::Node & node)
@@ -408,6 +646,7 @@ QTreeWidgetItem* PEStructureWidget::addNodeItem(QTreeWidgetItem* parent, const p
     item->setData(ColField, RoleOffset, node.offset);
     item->setData(ColField, RoleSize, node.size);
     item->setData(ColField, RoleAddress, QVariant::fromValue<qulonglong>(mBase + node.offset));
+    item->setData(ColField, RoleDefaultExpanded, node.expanded);
 
     QFont font = mTree->font();
     font.setBold(true);
