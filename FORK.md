@@ -65,6 +65,13 @@ live debuggee memory and against a file in a test harness.
 - `Copy PE report` / `Save PE report...` export the whole tree as text (206 lines for notepad.exe).
 - If a memory region created with Alt+Left click starts with `MZ`/`PE\0\0`, the tab follows it
   automatically unless `Auto-parse selected dump region` is unchecked.
+- The tree has a filter row: `Ctrl+F` focuses it, typing keeps only fields whose name or comment
+  contains every word of the query, `values && addresses` extends the search to the Value, Offset,
+  Address and Size columns, and a status label reports how many fields match. `Esc` or the clear
+  button restores the whole structure, `Filter by this field` in the context menu fills the query
+  from the selected row. Matching fields reveal their parents so the structure stays readable.
+- `From dump` also works when the dump is scrolled into the middle of an image: if the address is
+  not a PE header, the base of the module that contains it is parsed and the status bar says so.
 - Adding the tab does not change the initially visible dump page.
 
 ## Memory regions
@@ -84,8 +91,8 @@ live debuggee memory and against a file in a test harness.
 
 ## Assembler
 
-- The Assemble dialog is a block editor: one instruction per line, `Enter` applies,
-  `Shift+Enter` inserts a newline, `Ctrl+Enter` applies with the completion popup closed.
+- The Assemble dialog is a block editor: one instruction per line, `Enter` inserts a newline,
+  `Ctrl+Enter` assembles the block (also from inside the completion popup) and `Esc` cancels.
 - Every line is validated separately in the background; a bad line is highlighted with its error
   and a hint, and the rest of the block is unaffected. Hinted lines are limited to the first five.
 - A completion popup offers mnemonics (including AVX-512), prefixes, `db/dw/dd/dq`, registers,
@@ -94,7 +101,9 @@ live debuggee memory and against a file in a test harness.
 - `Fix` rewrites a mistyped mnemonic when the corrected variant actually encodes (`mvo` -> `mov`).
 - Selecting several instructions pre-fills one line per instruction (up to 200) and patches the
   whole range. `Keep Size` refuses a block that does not fit, `Fill with NOP's` pads the replaced
-  range with `0x90`; unchanged bytes are not re-patched.
+  range with `0x90`; unchanged bytes are not re-patched. The replaced range is the sum of the
+  original instructions covered by every typed line, not just the first one, so both options work
+  for multi-line blocks and the selection afterwards starts at the right place.
 - Pasting a listing line (`Address ... Bytes ... instruction` or `address | bytes | instruction`)
   is recognised and only the instruction part is assembled.
 - Text is normalised on apply: extra spaces, space after comma, `0X` -> `0x`, `dwordptr` ->
@@ -145,12 +154,13 @@ live debuggee memory and against a file in a test harness.
 - `BUILD_AND_TESTS_PASSED` for a CMake + Ninja x64 Release build of `exe`, `headless` and
   `x64dbg_tests`; 87/87 headless tests pass. New coverage includes `patternfind` and
   `script_run_exit/branching`. The build was done after the branch was rebased onto upstream
-  `development` (`09fb6dc`), so it covers the current upstream engine as well.
-- The fork was first verified on a distribution built from the same GUI sources before that
-  rebase (the rebase added only upstream commits and touched no file this fork modifies):
-  two UI acceptance scripts, each with `=== failures: 0 ===`, exercised the assembler (popup,
-  `Fix`, NOP padding, Keep Size, block apply, listing paste) and the PE structures tab (parse from
-  dump and from a region, report, field edit and restore, auto-parse).
+  `development` (`84b7685`), so it covers the current upstream engine as well.
+- UI acceptance scripts ran against distributions built from the same GUI sources with
+  `=== failures: 0 ===` each: the assembler (popup, `Fix`, NOP padding, Keep Size, block apply,
+  listing paste, and the replaced span of a multi-line block), the PE structures tab (parse from
+  dump and from a region, report, field edit and restore, auto-parse) and its filter (`Esc` clears,
+  value search finds `e_magic`, the filter survives a re-parse). The rebase after those runs only
+  added upstream commits and touched no file this fork modifies.
 - Analysis and database changes were checked for parity against the unmodified implementation:
   function list comparison, and upstream reading the fork's `.dd64` and reproducing all tables.
 - The PE parser was compared field-by-field with `dumpbin /headers` for PE32 and PE32+ samples.
