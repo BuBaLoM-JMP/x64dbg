@@ -1,0 +1,55 @@
+settingset Events, EntryBreakpoint, 0
+init tests/patternfind.exe
+varnew $base, 0
+mov $base, patternfind:PatternData
+testassert $base, "pattern data symbol resolved"
+
+// Fully literal pattern at a known offset.
+find $base, "48 8B 05 11 22 33"
+testassert $result == $base + 1, "literal pattern found at its offset"
+
+// Wildcards must match the two masked bytes.
+find $base, "48 8B ?? ?? 22 33"
+testassert $result == $base + 1, "wildcard pattern matches masked bytes"
+
+// Wildcards at the end of the pattern.
+find $base, "48 8B 05 ?? ??"
+testassert $result == $base + 1, "trailing wildcards match"
+
+// Nibble masks.
+find $base, "4? 8? 0? 1? 2?"
+testassert $result == $base + 1, "nibble mask pattern matches"
+
+// The literal tail selects the second occurrence, not the first prefix match.
+find $base, "48 8B 05 11 22 44"
+testassert $result == $base + 0xC, "literal tail selects the correct occurrence"
+find $base, "48 8B ?? ?? 22 44"
+testassert $result == $base + 0xC, "masked tail selects the correct occurrence"
+
+// Short literal pattern.
+find $base, "48 8D 0D A0 A1 A2"
+testassert $result == $base + 0x16, "short literal pattern found"
+
+// Search starts after the first match.
+find $base + 2, "48 8B 05 11 22 33"
+testassert $result == 0, "search offset past the match returns no result"
+
+// No match at all.
+find $base, "DE AD BE EF"
+testassert $result == 0, "absent pattern returns no result"
+
+// A pattern longer than the remaining readable region must fail cleanly
+// instead of reading out of bounds.
+find $base + 0x18, "48 8B 05 11 22 33 44 55 66 77 88 99 AA BB CC DD EE FF 00 11 22 33 44 55 66 77 88 99 AA BB CC DD EE FF 00"
+testassert $result == 0, "oversized pattern fails cleanly"
+
+// findall reports every occurrence (the data holds four 0xCC bytes, so the
+// overlapping two-byte pattern matches three times).
+findall $base, "CC CC", 0x22
+testassert $result == 3, "findall counts overlapping occurrences"
+
+// findall with wildcards: both "48 8B 05 11 22" prefixes are reported.
+findall $base, "48 8B ?? ?? 22", 0x22
+testassert $result == 2, "findall counts masked occurrences"
+
+ret

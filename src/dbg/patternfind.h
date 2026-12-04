@@ -45,4 +45,13 @@ size_t patternfind(
     const std::vector<PatternByte> & pattern //pattern to search
 );
 
+//returns: all matching offsets (overlapping matches included), up to maxresults
+void patternfindAll(
+    const unsigned char* data, //data
+    size_t datasize, //size of data
+    const std::vector<PatternByte> & pattern, //pattern to search
+    std::vector<size_t> & offsets, //output offsets; cleared before writing
+    size_t maxresults //maximum number of returned offsets
+);
+
 #endif // _PATTERNFIND_H

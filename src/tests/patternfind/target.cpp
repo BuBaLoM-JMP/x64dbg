@@ -1,0 +1,21 @@
+#include <windows.h>
+
+// Known byte sequence used by test.txt to exercise the pattern (mask) search
+// through the debugger commands. Keep the layout stable: the assertions in
+// test.txt refer to these offsets.
+extern "C" __declspec(dllexport) const unsigned char PatternData[] =
+{
+    0x90,                               // 0x00 filler
+    0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, // 0x01: literal prefix "48 8B 05 11 22 33"
+    0x44, 0x55, 0x66, 0x77, 0x88,       // 0x07 filler
+    0x48, 0x8B, 0x05, 0x11, 0x22, 0x44, // 0x0C: same prefix, different tail
+    0xCC, 0xCC, 0xCC, 0xCC,             // 0x12 filler
+    0x48, 0x8D, 0x0D, 0xA0, 0xA1, 0xA2, // 0x16: literal "48 8D 0D A0 A1 A2"
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 0x1C filler
+};
+
+int main()
+{
+    Sleep(10);
+    return 0;
+}

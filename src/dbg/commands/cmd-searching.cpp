@@ -198,15 +198,11 @@ bool cbInstrFindAll(int argc, char* argv[])
     GuiReferenceReloadData();
     SearchTimer ticks;
     int refCount = 0;
-    duint i = 0;
-    duint result = 0;
-    while(refCount < maxFindResults)
+    std::vector<size_t> offsets;
+    patternfindAll(data() + start, find_size, searchpattern, offsets, maxFindResults);
+    for(size_t offset : offsets)
     {
-        duint foundoffset = patternfind(data() + start + i, find_size - i, searchpattern);
-        if(foundoffset == -1)
-            break;
-        i += foundoffset + 1;
-        result = addr + i - 1;
+        const duint result = addr + offset;
         char msg[GUI_MAX_DISASSEMBLY_SIZE] = "";
         sprintf_s(msg, "%p", (void*)result);
         GuiReferenceSetRowCount(refCount + 1);
@@ -228,7 +224,6 @@ bool cbInstrFindAll(int argc, char* argv[])
                 strcpy_s(msg, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "[Error disassembling]")));
         }
         GuiReferenceSetCellContent(refCount, 1, msg);
-        result++;
         refCount++;
     }
     GuiReferenceReloadData();
