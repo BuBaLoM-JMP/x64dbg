@@ -5,14 +5,16 @@ upstream tree and adds a set of changes on top of the `development` branch. It i
 x64dbg build and is not endorsed by the x64dbg project; report problems with the changes described
 here in this fork, not upstream.
 
-Everything below is contained in the `improvements` branch (11 commits on top of upstream
-`development`, currently `09fb6dc`). The branch is split into three areas:
+Everything below is contained in the `improvements` branch (25 commits on top of upstream
+`development`, currently `6d8cc42`). The branch is split into these areas:
 
 | Area | Commits |
 | --- | --- |
 | Analysis engine + database layer | `analysis:`, `database:` (7 commits) |
-| GUI: PE structures, memory regions, assembler | `gui:` (3 commits) |
-| Documentation (this file, `FORK_RU.md`, README link) | `docs:` (1 commit) |
+| Script engine, masked search, script editor | `dbg:`, `gui:` (3 commits) |
+| Assembler: multi-line dialog, PE filter, `xasm` engine | `gui:`, `dbg:`, `tests:` (6 commits) |
+| Vendored Zydis 5 | `third-party:` (1 commit) |
+| Documentation (this file, `FORK_RU.md`, README link) | `docs:` (8 commits) |
 
 ## Analysis and database
 
