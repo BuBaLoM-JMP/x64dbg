@@ -12,8 +12,9 @@
 #include "disasm_helper.h"
 #include "datainst_helper.h"
 #include "debugger.h"
+#include "xasm/xasm.h"
 
-AssemblerEngine assemblerEngine = AssemblerEngine::XEDParse;
+AssemblerEngine assemblerEngine = AssemblerEngine::xasm;
 
 namespace asmjit
 {
@@ -38,12 +39,58 @@ static bool cbUnknown(const char* text, ULONGLONG* value)
     return true;
 }
 
+static bool xasmResolve(const char* text, void* /*userData*/, uint64_t* value)
+{
+    ULONGLONG val = 0;
+    if(!cbUnknown(text, &val))
+        return false;
+    *value = val;
+    return true;
+}
+
+static bool assembleXasm(duint addr, unsigned char* dest, int destsize, int* size,
+                         const char* instruction, char* error)
+{
+    xasm::Options options;
+#ifdef _WIN64
+    options.mode = xasm::Mode::X64;
+#else
+    options.mode = xasm::Mode::X86;
+#endif
+    options.address = addr;
+    options.resolver = xasmResolve;
+
+    xasm::EncodeResult result;
+    char errorBuffer[MAX_ERROR_SIZE] = "";
+    if(!xasm::Assemble(options, instruction, &result, errorBuffer, sizeof(errorBuffer)))
+    {
+        if(error)
+            strcpy_s(error, MAX_ERROR_SIZE, errorBuffer);
+        return false;
+    }
+    if(result.length == 0 || result.length > destsize)
+    {
+        if(error)
+            strcpy_s(error, MAX_ERROR_SIZE, "instruction does not fit the destination buffer");
+        return false;
+    }
+    if(dest)
+        memcpy(dest, result.bytes, result.length);
+    if(size)
+        *size = result.length;
+    return true;
+}
+
 bool assemble(duint addr, unsigned char* dest, int destsize, int* size, const char* instruction, char* error)
 {
     if(isdatainstruction(instruction))
     {
         return tryassembledata(addr, dest, destsize, size, instruction, error);
     }
+
+    if(assemblerEngine == AssemblerEngine::xasm)
+        return assembleXasm(addr, dest, destsize, size, instruction, error);
+
     if(strlen(instruction) >= XEDPARSE_MAXBUFSIZE)
         return false;
     XEDPARSE parse;

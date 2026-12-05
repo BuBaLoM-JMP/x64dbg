@@ -436,6 +436,12 @@ set(dbg_SOURCES
 	"src/dbg/watch.h"
 	"src/dbg/x64dbg.cpp"
 	"src/dbg/x64dbg.h"
+	"src/dbg/xasm/xasm.cpp"
+	"src/dbg/xasm/xasm.h"
+	"src/dbg/xasm/xasm_encoder.cpp"
+	"src/dbg/xasm/xasm_internal.h"
+	"src/dbg/xasm/xasm_parser.cpp"
+	"src/dbg/xasm/xasm_tables.cpp"
 	"src/dbg/xrefs.cpp"
 	"src/dbg/xrefs.h"
 )
