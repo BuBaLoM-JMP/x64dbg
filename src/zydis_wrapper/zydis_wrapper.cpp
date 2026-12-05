@@ -72,6 +72,14 @@ void Zydis::Reset(bool disasm64)
         ZydisDecoderInit(&mDecoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     else
         ZydisDecoderInit(&mDecoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    // Zydis 5 makes some ISA extensions opt-in decoder modes. APX, AMX,
+    // AVX10 and the other modern extensions are enabled by default; AMD
+    // branches are enabled explicitly to keep the old behaviour.
+    //
+    // NOTE: KNC/MVEX is a separate instruction set in Zydis 5: enabling the KNC
+    // mode makes every 0x62 prefix decode as MVEX, which breaks AVX-512. The
+    // global disassembler therefore stays in the default (EVEX/APX) mode.
+    ZydisDecoderEnableMode(&mDecoder, ZYDIS_DECODER_MODE_AMD_BRANCHES, ZYAN_TRUE);
 }
 
 bool Zydis::Disassemble(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFER])
