@@ -7,7 +7,8 @@ enum class AssemblerEngine
 {
     XEDParse = 0,
     Keystone = 1,
-    asmjit = 2
+    asmjit = 2,
+    xasm = 3
 };
 
 extern AssemblerEngine assemblerEngine;

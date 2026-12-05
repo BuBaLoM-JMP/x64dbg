@@ -83,6 +83,8 @@ sources = [
     "src/dbg/WinInet-Downloader/*.cpp",
     "src/dbg/WinInet-Downloader/*.h",
     "src/dbg/XEDParse/*.h",
+    "src/dbg/xasm/*.cpp",
+    "src/dbg/xasm/*.h",
 ]
 private-link-libraries = [
     "::zydis_wrapper",
