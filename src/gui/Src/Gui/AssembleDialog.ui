@@ -108,12 +108,19 @@
       </widget>
      </item>
      <item>
-      <widget class="QRadioButton" name="radioXEDParse">
+      <widget class="QRadioButton" name="radioXasm">
        <property name="text">
-        <string>&amp;XEDParse</string>
+        <string>&amp;xasm</string>
        </property>
        <property name="checked">
         <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QRadioButton" name="radioXEDParse">
+       <property name="text">
+        <string>&amp;XEDParse</string>
        </property>
       </widget>
      </item>
