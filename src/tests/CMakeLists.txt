@@ -189,11 +189,27 @@ set(X64DBG_STANDARD_TESTS
     trace_cmd_condition
     database_callbacks
     heuristics
+    xasm
 )
 
 foreach(test_name IN LISTS X64DBG_STANDARD_TESTS)
     x64dbg_add_test(NAME "${test_name}")
 endforeach()
+
+# Keep the assembler test script in sync even when the test executable itself
+# does not need to be relinked (editing test.txt alone used to leave a stale
+# copy in the runtime directory).
+add_custom_command(
+    OUTPUT "${X64DBG_TEST_OUTPUT_DIR}/xasm/test.txt"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${X64DBG_TEST_OUTPUT_DIR}/xasm"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_LIST_DIR}/xasm/test.txt"
+        "${X64DBG_TEST_OUTPUT_DIR}/xasm/test.txt"
+    DEPENDS "${CMAKE_CURRENT_LIST_DIR}/xasm/test.txt"
+)
+add_custom_target(xasm_test_script ALL
+    DEPENDS "${X64DBG_TEST_OUTPUT_DIR}/xasm/test.txt")
+add_dependencies(x64dbg_tests xasm_test_script)
 
 x64dbg_add_test(
     NAME attach_pause
@@ -218,3 +234,29 @@ x64dbg_set_output_dir(heuristics_core "${X64DBG_TEST_OUTPUT_DIR}")
 add_dependencies(x64dbg_tests heuristics_core)
 
 # random_dll intentionally remains excluded while its scaffold stays disabled.
+
+# Standalone unit tests for the xasm assembler engine. They do not need a
+# debuggee and can be run directly from bin/<arch>/tests/xasm_tests.exe.
+add_executable(xasm_tests
+    "${CMAKE_CURRENT_LIST_DIR}/xasm/main.cpp"
+    "${PROJECT_SOURCE_DIR}/src/dbg/xasm/xasm.cpp"
+    "${PROJECT_SOURCE_DIR}/src/dbg/xasm/xasm_encoder.cpp"
+    "${PROJECT_SOURCE_DIR}/src/dbg/xasm/xasm_parser.cpp"
+    "${PROJECT_SOURCE_DIR}/src/dbg/xasm/xasm_tables.cpp"
+)
+x64dbg_apply_test_defaults(xasm_tests)
+target_include_directories(xasm_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/dbg"
+    "${PROJECT_SOURCE_DIR}/src/dbg/xasm"
+)
+target_link_libraries(xasm_tests PRIVATE zydis_wrapper)
+x64dbg_set_output_dir(xasm_tests "${X64DBG_TEST_OUTPUT_DIR}")
+add_dependencies(x64dbg_tests xasm_tests)
+add_custom_command(TARGET xasm_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_LIST_DIR}/xasm/corpus_x64.tsv"
+        "$<TARGET_FILE_DIR:xasm_tests>/corpus_x64.tsv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_LIST_DIR}/xasm/corpus_x86.tsv"
+        "$<TARGET_FILE_DIR:xasm_tests>/corpus_x86.tsv"
+)
