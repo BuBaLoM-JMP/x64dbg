@@ -91,8 +91,22 @@ live debuggee memory and against a file in a test harness.
 
 ## Assembler
 
+- **xasm engine.** A built-in assembler front-end (`src/dbg/xasm`) is the default for new
+  configurations; the saved `Engine, Assembler` setting still wins, so XEDParse and asmjit keep
+  working. xasm parses Intel syntax, builds a Zydis encoder request and decodes the produced bytes
+  again before returning them, so it never patches the debuggee with bytes that do not decode back
+  to the requested instruction; a wrong encoding becomes an error instead.
+- The parser is tolerant because the assembler is used from the command bar and scripts: missing
+  space after a comma, missing commas, upper case, implicit sizes (`mov rax, 23443`), decimal and
+  hex immediates, symbols and expressions through the debugger resolver, relative branches resolved
+  against the instruction address, and absolute memory operands turned into RIP-relative ones where
+  the encoding allows it. Errors carry a readable reason for the dialog.
+- The mnemonic table (2024 canonical names plus 21 aliases) is exposed to the UI, so the completion
+  popup and the validation thread use the same vocabulary as the encoder.
 - The Assemble dialog is a block editor: one instruction per line, `Enter` inserts a newline,
   `Ctrl+Enter` assembles the block (also from inside the completion popup) and `Esc` cancels.
+  The engine radio row starts with `xasm`; picking another engine stores the setting and
+  re-validates the editor immediately.
 - Every line is validated separately in the background; a bad line is highlighted with its error
   and a hint, and the rest of the block is unaffected. Hinted lines are limited to the first five.
 - A completion popup offers mnemonics (including AVX-512), prefixes, `db/dw/dd/dq`, registers,
@@ -152,9 +166,14 @@ live debuggee memory and against a file in a test harness.
 ## Verification
 
 - `BUILD_AND_TESTS_PASSED` for a CMake + Ninja x64 Release build of `exe`, `headless` and
-  `x64dbg_tests`; 87/87 headless tests pass. New coverage includes `patternfind` and
-  `script_run_exit/branching`. The build was done after the branch was rebased onto upstream
-  `development` (`84b7685`), so it covers the current upstream engine as well.
+  `x64dbg_tests`; 88/88 headless tests pass. New coverage includes `patternfind`,
+  `script_run_exit/branching` and the `xasm` integration test. The build was done after the branch
+  was rebased onto upstream `development` (`6d8cc42`), so it covers the current upstream engine as
+  well.
+- `xasm_tests.exe` (standalone, no debuggee): 2024 of 2024 canonical mnemonics and 21 aliases
+  recognised, the directed table passes, and both corpora round-trip - 3006 x64 instructions
+  (2940 byte-identical, 97.8%) and 3949 x86 instructions (100% byte-identical), 9148 checks with
+  0 failures. The x64 corpus is the one where a different but equivalent encoding is allowed.
 - UI acceptance scripts ran against distributions built from the same GUI sources with
   `=== failures: 0 ===` each: the assembler (popup, `Fix`, NOP padding, Keep Size, block apply,
   listing paste, and the replaced span of a multi-line block), the PE structures tab (parse from
