@@ -91,6 +91,7 @@ private slots:
     void on_plainTextEdit_textChanged();
     void on_checkBoxKeepSize_toggled(bool checked);
     void on_checkBoxFillWithNops_toggled(bool checked);
+    void on_radioXasm_clicked();
     void on_radioXEDParse_clicked();
     void on_radioAsmjit_clicked();
     void insertCompletionSlot(const QString & completion);

@@ -407,6 +407,10 @@ AssembleDialog::AssembleDialog(QWidget* parent) :
     {
         if(setting == 1 || setting == 2)
             ui->radioAsmjit->setChecked(true);
+        else if(setting == 0)
+            ui->radioXEDParse->setChecked(true);
+        else
+            ui->radioXasm->setChecked(true);
     }
 
     Config()->loadWindowGeometry(this);
@@ -1356,6 +1360,13 @@ void AssembleDialog::on_checkBoxKeepSize_toggled(bool checked)
 void AssembleDialog::on_checkBoxFillWithNops_toggled(bool checked)
 {
     bFillWithNopsChecked = checked;
+}
+
+void AssembleDialog::on_radioXasm_clicked()
+{
+    BridgeSettingSetUint("Engine", "Assembler", 3);
+    DbgSettingsUpdated();
+    validateInstruction(ui->plainTextEdit->toPlainText());
 }
 
 void AssembleDialog::on_radioXEDParse_clicked()
