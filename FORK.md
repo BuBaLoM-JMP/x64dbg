@@ -96,6 +96,10 @@ live debuggee memory and against a file in a test harness.
   working. xasm parses Intel syntax, builds a Zydis encoder request and decodes the produced bytes
   again before returning them, so it never patches the debuggee with bytes that do not decode back
   to the requested instruction; a wrong encoding becomes an error instead.
+- **Zydis 5.** The vendored decoder (`src/zydis_wrapper/Zydis`) is regenerated from Zydis 5.x,
+  which provides the encoder request structures xasm needs. The wrapper keeps the default ISA modes
+  (APX, AMX, AVX10, EVEX) and enables AMD branches explicitly; KNC/MVEX stays off because it
+  reinterprets every `0x62` prefix and would break AVX-512 disassembly.
 - The parser is tolerant because the assembler is used from the command bar and scripts: missing
   space after a comma, missing commas, upper case, implicit sizes (`mov rax, 23443`), decimal and
   hex immediates, symbols and expressions through the debugger resolver, relative branches resolved
