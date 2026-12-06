@@ -12,7 +12,9 @@
 #include "database_writer.h"
 
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 template<class TValue>
 class JSONWrapper
@@ -338,7 +340,7 @@ public:
                 deserializer.SetJson(jsonValue);
                 TValue value;
                 if(deserializer.Load(value))
-                    addNoLock(value);
+                    addNoLockMove(std::move(value));
             }
             return;
         }
@@ -366,6 +368,40 @@ public:
                         DbCallbackBatcher::Add(op, true);
                     }
                 }
+            }
+        }
+    }
+
+    // Inserts values already deserialized by a direct (non-jansson) parser.
+    // The no-callback path moves them under one lock acquisition; the callback
+    // path keeps the historical copy semantics for populateDbOperation().
+    void CacheLoadValues(std::vector<TValue> && values)
+    {
+        DbProfiler::TableScope profile(jsonKey());
+        profile.entries(values.size());
+        const bool active = DbCallbackBatcher::IsActive(true);
+
+        if(!active)
+        {
+            EXCLUSIVE_ACQUIRE(TLock);
+            for(auto & value : values)
+                addNoLockMove(std::move(value));
+            return;
+        }
+
+        for(auto & value : values)
+        {
+            bool added;
+            {
+                EXCLUSIVE_ACQUIRE(TLock);
+                added = addNoLock(value);
+            }
+            if(added)
+            {
+                DbOperation op {};
+                op.opType = DbOperationTypeAdd;
+                if(populateDbOperation(op, value))
+                    DbCallbackBatcher::Add(op, true);
             }
         }
     }
@@ -412,6 +448,22 @@ public:
     TMap & GetDataUnsafe()
     {
         return mMap;
+    }
+
+    const TMap & GetData() const
+    {
+        return mMap;
+    }
+
+    // Prepares the underlying container for a bulk load of `additional` entries.
+    // For hash maps this reserves the bucket array once for the whole table; doing
+    // it chunk by chunk would rehash on almost every chunk. Ordered maps (std::map)
+    // have no reserve() and simply ignore this.
+    void PrepareForLoad(size_t additional)
+    {
+        EXCLUSIVE_ACQUIRE(TLock);
+        if constexpr(hasReserve<TMap>::value)
+            mMap.reserve(mMap.size() + additional);
     }
 
     virtual void AdjustValue(TValue & value) const = 0;
@@ -466,12 +518,36 @@ protected:
     virtual bool populateDbOperation(DbOperation & op, const TValue & value) const = 0; // Should return whether a database notification is necessary or not
 
 private:
+    template<class T, class = void>
+    struct hasReserve : std::false_type
+    {
+    };
+
+    template<class T>
+    struct hasReserve<T, std::void_t<decltype(std::declval<T &>().reserve(size_t()))>> : std::true_type
+    {
+    };
+
     TMap mMap;
 
     bool addNoLock(const TValue & value)
     {
         mMap[makeKey(value)] = value;
         return true;
+    }
+
+    // Move variant for bulk loads: TValue can own a hash map and strings
+    // (XREFSINFO holds an unordered_map of references), so copying it into the
+    // table would duplicate all of that. The caller must not use the value
+    // afterwards, which holds for the no-callback load path.
+    void addNoLockMove(TValue && value)
+    {
+        const TKey key = makeKey(value);
+        auto found = mMap.find(key);
+        if(found == mMap.end())
+            mMap.emplace(key, std::move(value));
+        else
+            found->second = std::move(value);
     }
 
     bool getWhere(TValuePred predicate, TValue* value)

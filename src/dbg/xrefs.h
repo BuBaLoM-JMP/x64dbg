@@ -4,6 +4,12 @@
 #include "_global.h"
 #include "jansson/jansson_x64dbg.h"
 
+namespace JsonParallel
+{
+    class Document;
+    struct Stats;
+}
+
 bool XrefAdd(duint Address, duint From);
 duint XrefAddMulti(const XREF_EDGE* Edges, duint Count);
 // Same as XrefAddMulti, but the caller already knows the module range and the
@@ -19,6 +25,8 @@ void XrefDelRange(duint Start, duint End);
 class DbJsonWriter;
 void XrefCacheSave(DbJsonWriter & writer);
 void XrefCacheLoadArray(JSON jsonValues);
+void XrefPrepareForLoad(size_t count);
+bool XrefCacheLoadDirect(JsonParallel::Document & document, JsonParallel::Stats* stats);
 void XrefCacheLoad(JSON Root);
 void XrefClear(bool Terminating);
 

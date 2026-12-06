@@ -3,6 +3,12 @@
 
 #include "addrinfo.h"
 
+namespace JsonParallel
+{
+    class Document;
+    struct Stats;
+}
+
 struct FUNCTIONSINFO : RangeInfo
 {
     duint instructioncount;
@@ -18,6 +24,7 @@ class DbJsonWriter;
 void FunctionCacheSave(DbJsonWriter & writer);
 void FunctionCacheLoad(JSON Root);
 void FunctionCacheLoadArray(JSON jsonValues);
+bool FunctionCacheLoadDirect(JsonParallel::Document & document, JsonParallel::Stats* stats);
 bool FunctionEnum(FUNCTIONSINFO* List, size_t* Size);
 void FunctionClear(bool Terminating);
 void FunctionGetList(std::vector<FUNCTIONSINFO> & list);

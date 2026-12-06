@@ -3,11 +3,28 @@
 #include "addrinfo.h"
 #include "analysis/analysis_profiler.h"
 #include "database_cb_batcher.h"
+#include "jansson/json_parallel.h"
+
+#include <algorithm>
+#include <utility>
+#include <vector>
 
 struct XREFSINFO : AddrInfo
 {
     XREFTYPE type = XREF_NONE;
-    std::unordered_map<duint, XREF_RECORD> references;
+    // References sorted by address and unique by address (the first record wins,
+    // matching the previous unordered_map::emplace semantics). A vector beats a
+    // per-entry hash map by a wide margin once a database has millions of
+    // targets: no bucket array and no node allocation per reference.
+    std::vector<XREF_RECORD> references;
+
+    void addReference(const XREF_RECORD & record)
+    {
+        const auto itr = std::lower_bound(references.begin(), references.end(), record.addr,
+                                          [](const XREF_RECORD & left, duint addr) { return left.addr < addr; });
+        if(itr == references.end() || itr->addr != record.addr)
+            references.insert(itr, record);
+    }
 };
 
 struct XrefSerializer : AddrInfoSerializer<XREFSINFO>
@@ -16,11 +33,11 @@ struct XrefSerializer : AddrInfoSerializer<XREFSINFO>
     {
         AddrInfoSerializer::Save(value);
         auto references = json_array();
-        for(const auto & itr : value.references)
+        for(const auto & record : value.references)
         {
             auto reference = json_object();
-            json_object_set_new(reference, "addr", json_hex(itr.second.addr));
-            json_object_set_new(reference, "type", json_hex(itr.second.type));
+            json_object_set_new(reference, "addr", json_hex(record.addr));
+            json_object_set_new(reference, "type", json_hex(record.type));
             json_array_append_new(references, reference);
         }
         set("references", references);
@@ -37,24 +54,284 @@ struct XrefSerializer : AddrInfoSerializer<XREFSINFO>
         value.type = XREF_DATA;
         size_t i;
         JSON reference;
-        value.references.reserve(json_array_size(references));
+        std::vector<XREF_RECORD> records;
+        records.reserve(json_array_size(references));
         json_array_foreach(references, i, reference)
         {
             XREF_RECORD record;
             record.addr = duint(json_hex_value(json_object_get(reference, "addr")));
             record.type = XREFTYPE(json_hex_value(json_object_get(reference, "type")));
             value.type = std::max(record.type, value.type);
-            value.references.emplace(record.addr, record);
+            records.push_back(record);
+        }
+        std::stable_sort(records.begin(), records.end(),
+                         [](const XREF_RECORD & a, const XREF_RECORD & b) { return a.addr < b.addr; });
+        value.references.reserve(records.size());
+        for(const auto & record : records)
+        {
+            if(value.references.empty() || value.references.back().addr != record.addr)
+                value.references.push_back(record);
         }
         return true;
     }
 };
+
+struct ParsedXrefRange
+{
+    bool ok = false;
+    std::vector<XREFSINFO> values;
+};
+
+// Direct parser for the canonical xref entry shape. It is deliberately strict:
+// any deviation returns ok=false and the caller reloads the whole table through
+// the jansson chunk path (entries inserted so far are overwritten by that path).
+static ParsedXrefRange parseXrefRange(const char* data, const std::vector<JsonParallel::Element> & elements, size_t begin, size_t end)
+{
+    ParsedXrefRange result;
+    result.values.reserve(end - begin);
+
+    // A handful of modules is expected; keep the cache tiny and linear.
+    std::vector<std::pair<std::string, duint>> modules;
+    modules.reserve(4);
+    std::string module;
+    module.reserve(64);
+
+    for(size_t index = begin; index < end; index++)
+    {
+        JsonParallel::DirectCursor cursor{ data, elements[index].end, elements[index].begin };
+        XREFSINFO value {};
+        value.manual = true;
+        value.type = XREF_DATA;
+        unsigned long long number = 0;
+
+        if(!cursor.consume('{') || !cursor.member("module") || !cursor.parseString(module))
+            return {};
+        duint moduleHash = 0;
+        bool found = false;
+        for(const auto & cached : modules)
+        {
+            if(cached.first == module)
+            {
+                moduleHash = cached.second;
+                found = true;
+                break;
+            }
+        }
+        if(!found)
+        {
+            moduleHash = ModHashFromName(module.c_str());
+            modules.emplace_back(module, moduleHash);
+        }
+        value.modhash = moduleHash;
+
+        if(!cursor.consume(',') || !cursor.member("address") || !cursor.parseHex(number))
+            return {};
+        value.addr = duint(number);
+        if(!cursor.consume(',') || !cursor.member("manual") || !cursor.parseBool(value.manual))
+            return {};
+        if(!cursor.consume(',') || !cursor.member("references") || !cursor.consume('['))
+            return {};
+
+        std::vector<XREF_RECORD> references;
+        if(!cursor.consume(']'))
+        {
+            for(;;)
+            {
+                XREF_RECORD record {};
+                if(!cursor.consume('{') || !cursor.member("addr") || !cursor.parseHex(number))
+                    return {};
+                record.addr = duint(number);
+                if(!cursor.consume(',') || !cursor.member("type") || !cursor.parseHex(number))
+                    return {};
+                record.type = XREFTYPE(number);
+                if(!cursor.consume('}'))
+                    return {};
+                references.push_back(record);
+
+                if(cursor.consume(','))
+                    continue;
+                if(cursor.consume(']'))
+                    break;
+                return {};
+            }
+        }
+
+        if(!cursor.consume('}') || !cursor.finish())
+            return {};
+
+        std::stable_sort(references.begin(), references.end(),
+                         [](const XREF_RECORD & a, const XREF_RECORD & b) { return a.addr < b.addr; });
+        value.references.reserve(references.size());
+        for(const auto & record : references)
+        {
+            value.type = std::max(record.type, value.type);
+            if(value.references.empty() || value.references.back().addr != record.addr)
+                value.references.push_back(record);
+        }
+        result.values.push_back(std::move(value));
+    }
+
+    result.ok = true;
+    return result;
+}
 
 struct Xrefs : AddrInfoHashMap<LockCrossReferences, XREFSINFO, XrefSerializer>
 {
     const char* jsonKey() const override
     {
         return "xrefs";
+    }
+
+    // Direct streaming writer: with millions of entries, building a jansson
+    // object per entry and per reference (plus dumping it again) costs more than
+    // the formatting itself. The JSON produced here is the same shape the
+    // serializer emits - {"module":...,"address":...,"manual":...,
+    // "references":[{"addr":...,"type":...}, ...]} - written into a reused buffer.
+    void CacheSave(DbJsonWriter & writer) const
+    {
+        DbProfiler::TableScope profile("xrefs");
+        SHARED_ACQUIRE(LockCrossReferences);
+        const auto & data = GetData();
+        if(data.empty())
+            return;
+
+        static constexpr char hexDigits[] = "0123456789ABCDEF";
+        std::unordered_map<duint, std::string> moduleNames;
+        moduleNames.reserve(16);
+
+        std::string entry;
+        const auto appendHex = [&entry](duint value)
+        {
+            char reversed[16];
+            int count = 0;
+            auto remaining = unsigned long long(value);
+            do
+            {
+                reversed[count++] = hexDigits[remaining & 0xF];
+                remaining >>= 4;
+            } while(remaining);
+            entry.append("0x");
+            while(count > 0)
+                entry.push_back(reversed[--count]);
+        };
+        const auto appendEscaped = [&entry](const std::string & text)
+        {
+            entry.push_back('"');
+            for(const char c : text)
+            {
+                switch(c)
+                {
+                case '"':
+                    entry.append("\\\"");
+                    break;
+                case '\\':
+                    entry.append("\\\\");
+                    break;
+                case '\b':
+                    entry.append("\\b");
+                    break;
+                case '\f':
+                    entry.append("\\f");
+                    break;
+                case '\n':
+                    entry.append("\\n");
+                    break;
+                case '\r':
+                    entry.append("\\r");
+                    break;
+                case '\t':
+                    entry.append("\\t");
+                    break;
+                default:
+                    if(static_cast<unsigned char>(c) < 0x20)
+                    {
+                        entry.append("\\u00");
+                        entry.push_back(hexDigits[(c >> 4) & 0xF]);
+                        entry.push_back(hexDigits[c & 0xF]);
+                    }
+                    else
+                    {
+                        entry.push_back(c);
+                    }
+                    break;
+                }
+            }
+            entry.push_back('"');
+        };
+
+        bool started = false;
+        uint64_t entries = 0;
+        for(const auto & itr : data)
+        {
+            const XREFSINFO & value = itr.second;
+            entry.clear();
+            const size_t approxBytes = 96 + value.references.size() * 36;
+            if(entry.capacity() < approxBytes)
+                entry.reserve(approxBytes);
+
+            auto moduleFound = moduleNames.find(value.modhash);
+            if(moduleFound == moduleNames.end())
+                moduleFound = moduleNames.emplace(value.modhash, ModNameFromHash(value.modhash)).first;
+
+            entry.append("{\"module\":");
+            appendEscaped(moduleFound->second);
+            entry.append(",\"address\":\"");
+            appendHex(value.addr);
+            entry.append("\",\"manual\":");
+            entry.append(value.manual ? "true" : "false");
+            entry.append(",\"references\":[");
+            bool firstReference = true;
+            for(const auto & reference : value.references)
+            {
+                if(!firstReference)
+                    entry.push_back(',');
+                firstReference = false;
+                entry.append("{\"addr\":\"");
+                appendHex(reference.addr);
+                entry.append("\",\"type\":\"");
+                appendHex(reference.type);
+                entry.append("\"}");
+            }
+            entry.append("]}");
+
+            if(!started)
+            {
+                if(!writer.beginMember("xrefs") || !writer.beginArray())
+                    break;
+                started = true;
+            }
+            else if(!writer.separator())
+            {
+                break;
+            }
+            if(!writer.writeRaw(entry.data(), entry.size()))
+                break;
+            entries++;
+        }
+
+        if(started)
+        {
+            writer.endArray();
+            profile.entries(entries);
+        }
+    }
+
+    // Returns false when the caller should use the jansson chunk path instead
+    // (plugin load notifications active, or a strict-parse failure). Ranges
+    // consumed before a failure are overwritten by that fallback path.
+    bool CacheLoadDirect(JsonParallel::Document & document, JsonParallel::Stats* stats)
+    {
+        if(DbCallbackBatcher::IsActive(true))
+            return false;
+        return document.forEachParsedRange("xrefs", &parseXrefRange,
+                                           [this](ParsedXrefRange && range)
+        {
+            CacheLoadValues(std::move(range.values));
+            return true;
+        }, stats, [this](size_t count)
+        {
+            PrepareForLoad(count);
+        });
     }
 
     bool supportsDbOperations() const override // Xrefs don't have database notifications
@@ -171,7 +448,7 @@ duint XrefAddMulti(const XREF_EDGE* Edges, duint Count)
 
         auto & info = *addressInfo.info;
         auto & xrefRecord = fromInfo.xrefRecord;
-        info.references.emplace(xrefRecord.addr, xrefRecord);
+        info.addReference(xrefRecord);
         info.type = std::max(info.type, xrefRecord.type);
 
         switch(xrefRecord.type)
@@ -228,7 +505,7 @@ duint XrefAddMultiTyped(duint ModuleBase, duint ModuleSize, duint ModuleHash, co
         XREF_RECORD record;
         record.addr = Edges[i].from - ModuleBase;
         record.type = Types[i];
-        info.references.emplace(record.addr, record);
+        info.addReference(record);
         info.type = std::max(info.type, record.type);
 
         switch(record.type)
@@ -265,9 +542,9 @@ bool XrefGet(duint Address, XREF_INFO* List)
         return false;
     auto moduleBase = ModBaseFromAddr(Address);
     auto ptr = List->references;
-    for(const auto & itr : found->second.references)
+    for(const auto & record : found->second.references)
     {
-        *ptr = itr.second;
+        *ptr = record;
         ptr->addr += moduleBase;
         ++ptr;
     }
@@ -308,6 +585,16 @@ void XrefCacheSave(DbJsonWriter & writer)
 void XrefCacheLoadArray(JSON jsonValues)
 {
     xrefs.CacheLoadArray(jsonValues);
+}
+
+void XrefPrepareForLoad(size_t count)
+{
+    xrefs.PrepareForLoad(count);
+}
+
+bool XrefCacheLoadDirect(JsonParallel::Document & document, JsonParallel::Stats* stats)
+{
+    return xrefs.CacheLoadDirect(document, stats);
 }
 
 void XrefCacheLoad(JSON Root)

@@ -24,9 +24,76 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "filemap.h"
 #include "jansson/jansson_x64dbg.h"
+
+// Text helpers for the direct (per-table) writers: formatting an entry by hand
+// into a reused buffer is far cheaper than building a jansson object for it.
+namespace DbJsonText
+{
+    inline void appendHex(std::string & out, unsigned long long value)
+    {
+        static constexpr char digits[] = "0123456789ABCDEF";
+        char reversed[16];
+        int count = 0;
+        do
+        {
+            reversed[count++] = digits[value & 0xF];
+            value >>= 4;
+        } while(value);
+        out.append("0x");
+        while(count > 0)
+            out.push_back(reversed[--count]);
+    }
+
+    inline void appendJsonString(std::string & out, const std::string & text)
+    {
+        static constexpr char digits[] = "0123456789ABCDEF";
+        out.push_back('"');
+        for(const char c : text)
+        {
+            switch(c)
+            {
+            case '"':
+                out.append("\\\"");
+                break;
+            case '\\':
+                out.append("\\\\");
+                break;
+            case '\b':
+                out.append("\\b");
+                break;
+            case '\f':
+                out.append("\\f");
+                break;
+            case '\n':
+                out.append("\\n");
+                break;
+            case '\r':
+                out.append("\\r");
+                break;
+            case '\t':
+                out.append("\\t");
+                break;
+            default:
+                if(static_cast<unsigned char>(c) < 0x20)
+                {
+                    out.append("\\u00");
+                    out.push_back(digits[(c >> 4) & 0xF]);
+                    out.push_back(digits[c & 0xF]);
+                }
+                else
+                {
+                    out.push_back(c);
+                }
+                break;
+            }
+        }
+        out.push_back('"');
+    }
+}
 
 class DbJsonWriter
 {
@@ -108,6 +175,17 @@ public:
     bool separator()
     {
         return raw(",");
+    }
+
+    /** \brief Writes already serialized JSON bytes (used by the direct table writers). */
+    bool writeRaw(const char* data, size_t size)
+    {
+        if(!mOk)
+            return false;
+        mBytes += size;
+        if(!mWriter.Write(data, size))
+            mOk = false;
+        return mOk;
     }
 
 private:

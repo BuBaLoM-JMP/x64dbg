@@ -22,9 +22,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace JsonParallel
@@ -36,6 +40,10 @@ namespace JsonParallel
     // Chunk size for the streaming loader: small enough to keep the peak tree
     // memory low, large enough to amortize the thread hand-off.
     constexpr size_t StreamingChunkBytes = 1u * 1024u * 1024u;
+    // Chunk size for the direct (non-jansson) loader: the parsed values are kept
+    // in flight, so this is bounded by worker count * chunk value memory.
+    constexpr size_t DirectChunkBytes = 2u * 1024u * 1024u;
+    constexpr size_t DirectMaxWorkers = 12;
     // Below this many bytes of parallel work the thread hand-off costs more than
     // it saves.
     constexpr size_t MinBytesPerThread = 2u * 1024u * 1024u;
@@ -48,6 +56,12 @@ namespace JsonParallel
         size_t serialBytes = 0;
     };
 
+    struct Element
+    {
+        size_t begin;
+        size_t end;
+    };
+
     struct Member
     {
         size_t keyBegin;   // position of the opening quote
@@ -55,12 +69,8 @@ namespace JsonParallel
         size_t valueBegin;
         size_t valueEnd;
         bool escapedKey;
-    };
-
-    struct Element
-    {
-        size_t begin;
-        size_t end;
+        std::vector<Element> elements; // filled only for deferred array members
+        bool elementsScanned = false;
     };
 
     inline void skipWhitespace(const char* data, size_t size, size_t & pos)
@@ -75,6 +85,9 @@ namespace JsonParallel
     }
 
     // pos points at the opening quote; on success pos is one past the closing quote.
+    // Uses memchr (SIMD) to jump between the quote/backslash candidates: a large
+    // database document is hundreds of megabytes of short strings, and scanning
+    // them byte by byte in scanValue dominated document setup.
     inline bool scanString(const char* data, size_t size, size_t & pos, bool* escaped = nullptr)
     {
         if(pos >= size || data[pos] != '"')
@@ -82,19 +95,21 @@ namespace JsonParallel
         pos++;
         while(pos < size)
         {
-            const char c = data[pos++];
-            if(c == '\\')
+            const char* quote = static_cast<const char*>(memchr(data + pos, '"', size - pos));
+            if(!quote)
+                return false;
+            const char* slash = static_cast<const char*>(memchr(data + pos, '\\', size_t(quote - (data + pos))));
+            if(!slash)
             {
-                if(pos >= size)
-                    return false;
-                if(escaped)
-                    *escaped = true;
-                pos++;
-            }
-            else if(c == '"')
-            {
+                pos = size_t(quote - data) + 1;
                 return true;
             }
+            if(escaped)
+                *escaped = true;
+            pos = size_t(slash - data) + 1; // at the escaped character
+            if(pos >= size)
+                return false;
+            pos++; // skip it (it may be an escaped quote)
         }
         return false;
     }
@@ -149,8 +164,14 @@ namespace JsonParallel
         return false;
     }
 
-    // Splits the root object into top-level members.
-    inline bool scanRootMembers(const char* data, size_t size, std::vector<Member> & members)
+    inline bool scanArrayElements(const char* data, size_t size, size_t begin, size_t end, std::vector<Element> & elements, size_t* outEnd = nullptr);
+
+    // Splits the root object into top-level members. When deferredKeys are given,
+    // matching array members are split into elements in the same pass (their
+    // elements are stored in the Member), which saves a second full scan of the
+    // document when the streaming loader later consumes those tables.
+    inline bool scanRootMembers(const char* data, size_t size, std::vector<Member> & members,
+                                const char* const* deferredKeys = nullptr, size_t deferredCount = 0)
     {
         members.clear();
         size_t pos = 0;
@@ -179,10 +200,36 @@ namespace JsonParallel
 
             skipWhitespace(data, size, pos);
             member.valueBegin = pos;
-            if(!scanValue(data, size, pos))
-                return false;
-            member.valueEnd = pos;
-            members.push_back(member);
+
+            bool deferredArray = false;
+            if(deferredKeys && !member.escapedKey && pos < size && data[pos] == '[')
+            {
+                const size_t keyLength = member.keyEnd - member.keyBegin - 2;
+                for(size_t i = 0; i < deferredCount; i++)
+                {
+                    if(strlen(deferredKeys[i]) == keyLength &&
+                       memcmp(data + member.keyBegin + 1, deferredKeys[i], keyLength) == 0)
+                    {
+                        deferredArray = true;
+                        break;
+                    }
+                }
+            }
+
+            if(deferredArray)
+            {
+                if(!scanArrayElements(data, size, pos, size, member.elements, &member.valueEnd))
+                    return false;
+                member.elementsScanned = true;
+                pos = member.valueEnd;
+            }
+            else
+            {
+                if(!scanValue(data, size, pos))
+                    return false;
+                member.valueEnd = pos;
+            }
+            members.push_back(std::move(member));
 
             skipWhitespace(data, size, pos);
             if(pos >= size)
@@ -199,7 +246,7 @@ namespace JsonParallel
     }
 
     // Splits an array span (including brackets) into its elements.
-    inline bool scanArrayElements(const char* data, size_t size, size_t begin, size_t end, std::vector<Element> & elements)
+    inline bool scanArrayElements(const char* data, size_t size, size_t begin, size_t end, std::vector<Element> & elements, size_t* outEnd)
     {
         elements.clear();
         size_t pos = begin;
@@ -211,7 +258,11 @@ namespace JsonParallel
         {
             skipWhitespace(data, end, pos);
             if(pos < end && data[pos] == ']')
+            {
+                if(outEnd)
+                    *outEnd = pos + 1;
                 return true;
+            }
 
             Element element = {};
             element.begin = pos;
@@ -229,10 +280,179 @@ namespace JsonParallel
                 continue;
             }
             if(data[pos] == ']')
+            {
+                if(outEnd)
+                    *outEnd = pos + 1;
                 return true;
+            }
             return false;
         }
     }
+
+    // Cursor for the direct table parsers. It intentionally accepts only the
+    // canonical shapes produced by this build and by upstream (fixed member
+    // order, quoted hex values, simple escapes). Anything else makes the caller
+    // fall back to the jansson tree path, so correctness never depends on this
+    // parser being a complete JSON implementation.
+    struct DirectCursor
+    {
+        const char* data = nullptr;
+        size_t limit = 0;
+        size_t pos = 0;
+
+        void skipWs()
+        {
+            skipWhitespace(data, limit, pos);
+        }
+
+        bool consume(char expected)
+        {
+            skipWs();
+            if(pos >= limit || data[pos] != expected)
+                return false;
+            pos++;
+            return true;
+        }
+
+        bool consumeLiteral(const char* literal)
+        {
+            skipWs();
+            const size_t length = strlen(literal);
+            if(pos > limit || limit - pos < length || memcmp(data + pos, literal, length) != 0)
+                return false;
+            pos += length;
+            return true;
+        }
+
+        // Consumes `"key":`.
+        bool member(const char* key)
+        {
+            skipWs();
+            if(pos >= limit || data[pos] != '"')
+                return false;
+            pos++;
+            for(const char* p = key; *p; p++)
+            {
+                if(pos >= limit || data[pos] != *p)
+                    return false;
+                pos++;
+            }
+            if(pos >= limit || data[pos] != '"')
+                return false;
+            pos++;
+            return consume(':');
+        }
+
+        bool parseString(std::string & out)
+        {
+            out.clear();
+            skipWs();
+            if(pos >= limit || data[pos] != '"')
+                return false;
+            pos++;
+            while(pos < limit)
+            {
+                const auto c = static_cast<unsigned char>(data[pos++]);
+                if(c == '"')
+                    return true;
+                if(c < 0x20)
+                    return false;
+                if(c != '\\')
+                {
+                    out.push_back(char(c));
+                    continue;
+                }
+                if(pos >= limit)
+                    return false;
+                switch(data[pos++])
+                {
+                case '"':
+                    out.push_back('"');
+                    break;
+                case '\\':
+                    out.push_back('\\');
+                    break;
+                case '/':
+                    out.push_back('/');
+                    break;
+                case 'b':
+                    out.push_back('\b');
+                    break;
+                case 'f':
+                    out.push_back('\f');
+                    break;
+                case 'n':
+                    out.push_back('\n');
+                    break;
+                case 'r':
+                    out.push_back('\r');
+                    break;
+                case 't':
+                    out.push_back('\t');
+                    break;
+                default:
+                    return false; // \uXXXX and anything else: use the fallback
+                }
+            }
+            return false;
+        }
+
+        bool parseHex(unsigned long long & value)
+        {
+            value = 0;
+            skipWs();
+            if(pos >= limit || data[pos] != '"')
+                return false;
+            pos++;
+            if(limit - pos < 3 || data[pos] != '0' || (data[pos + 1] != 'x' && data[pos + 1] != 'X'))
+                return false;
+            pos += 2;
+            bool any = false;
+            while(pos < limit)
+            {
+                const char c = data[pos];
+                if(c == '"')
+                {
+                    pos++;
+                    return any;
+                }
+                unsigned digit;
+                if(c >= '0' && c <= '9')
+                    digit = unsigned(c - '0');
+                else if(c >= 'a' && c <= 'f')
+                    digit = unsigned(c - 'a' + 10);
+                else if(c >= 'A' && c <= 'F')
+                    digit = unsigned(c - 'A' + 10);
+                else
+                    return false;
+                value = (value << 4) | digit;
+                any = true;
+                pos++;
+            }
+            return false;
+        }
+
+        bool parseBool(bool & value)
+        {
+            if(consumeLiteral("true"))
+            {
+                value = true;
+                return true;
+            }
+            if(consumeLiteral("false"))
+            {
+                value = false;
+                return true;
+            }
+            return false;
+        }
+
+        bool finish()
+        {
+            skipWs();
+            return pos == limit;
+        }
+    };
 
     struct ArrayPlan
     {
@@ -462,15 +682,16 @@ namespace JsonParallel
             mDeferred.clear();
 
             std::vector<Member> members;
-            if(!scanRootMembers(data, size, members) || members.empty())
+            if(!scanRootMembers(data, size, members, deferredKeys, deferredCount) || members.empty())
                 return nullptr;
 
             JSON root = json_object();
             if(!root)
                 return nullptr;
 
-            for(const auto & member : members)
+            for(size_t memberIndex = 0; memberIndex < members.size(); memberIndex++)
             {
+                auto & member = members[memberIndex];
                 if(member.escapedKey || data[member.valueBegin] == '\0')
                 {
                     json_decref(root);
@@ -495,7 +716,12 @@ namespace JsonParallel
                         json_decref(root);
                         return nullptr;
                     }
-                    mDeferred[key] = { member.valueBegin, member.valueEnd };
+                    Span span;
+                    span.valueBegin = member.valueBegin;
+                    span.valueEnd = member.valueEnd;
+                    span.elements = std::move(member.elements);
+                    span.hasElements = member.elementsScanned;
+                    mDeferred[key] = std::move(span);
                     continue;
                 }
 
@@ -524,20 +750,31 @@ namespace JsonParallel
         \param key Table name.
         \param onChunk Called with an array of entries; it must not retain the array.
         \param stats Optional counters.
+        \param onStart Optional callback invoked once with the total number of entries,
+        before the first chunk is consumed (used to reserve hash table buckets).
         \return false when a chunk could not be parsed.
         */
         template<class TFn>
-        bool forEachChunk(const char* key, TFn onChunk, Stats* stats = nullptr)
+        bool forEachChunk(const char* key, TFn onChunk, Stats* stats = nullptr,
+                          const std::function<void (size_t)> & onStart = nullptr)
         {
             auto found = mDeferred.find(key);
             if(found == mDeferred.end())
                 return true;
 
-            std::vector<Element> elements;
-            if(!scanArrayElements(mData, mSize, found->second.valueBegin, found->second.valueEnd, elements))
-                return false;
+            std::vector<Element> scannedElements;
+            const std::vector<Element>* elementsPtr = &found->second.elements;
+            if(!found->second.hasElements)
+            {
+                if(!scanArrayElements(mData, mSize, found->second.valueBegin, found->second.valueEnd, scannedElements))
+                    return false;
+                elementsPtr = &scannedElements;
+            }
+            const std::vector<Element> & elements = *elementsPtr;
             if(elements.empty())
                 return true;
+            if(onStart)
+                onStart(elements.size());
 
             // Chunk texts, split at element boundaries.
             std::vector<Chunk> chunks;
@@ -664,11 +901,173 @@ namespace JsonParallel
             return success;
         }
 
+        /**
+        \brief Parses the elements of a deferred table directly (no jansson tree) and
+        hands the parsed ranges to the consumer in document order.
+
+        parseRange(data, elements, begin, end) runs on worker threads and returns a
+        default-constructible, movable result with a bool `ok` member.
+        consumeRange(Result&&) runs on the calling thread.
+        \return false when a range failed to parse; ranges consumed before that point
+        stay consumed, so the caller must be prepared to re-read the table through
+        forEachChunk() (which overwrites the same entries).
+        */
+        template<class TParse, class TConsume>
+        bool forEachParsedRange(const char* key, TParse parseRange, TConsume consumeRange,
+                                Stats* stats = nullptr, const std::function<void (size_t)> & onStart = nullptr)
+        {
+            auto found = mDeferred.find(key);
+            if(found == mDeferred.end())
+                return true;
+
+            std::vector<Element> scannedElements;
+            const std::vector<Element>* elementsPtr = &found->second.elements;
+            if(!found->second.hasElements)
+            {
+                if(!scanArrayElements(mData, mSize, found->second.valueBegin, found->second.valueEnd, scannedElements))
+                    return false;
+                elementsPtr = &scannedElements;
+            }
+            const std::vector<Element> & elements = *elementsPtr;
+            if(elements.empty())
+                return true;
+            if(onStart)
+                onStart(elements.size());
+
+            struct Range
+            {
+                size_t begin;
+                size_t end;
+            };
+            std::vector<Range> ranges;
+            size_t parallelBytes = 0;
+            size_t rangeBegin = 0;
+            size_t rangeBytes = 0;
+            for(size_t e = 0; e < elements.size(); e++)
+            {
+                rangeBytes += elements[e].end - elements[e].begin;
+                const bool last = e + 1 == elements.size();
+                if(!last && rangeBytes < DirectChunkBytes)
+                    continue;
+                ranges.push_back({ rangeBegin, e + 1 });
+                parallelBytes += elements[e].end - elements[rangeBegin].begin;
+                rangeBegin = e + 1;
+                rangeBytes = 0;
+            }
+
+            using Result = typename std::decay<decltype(parseRange(mData, elements, size_t(0), size_t(0)))>::type;
+            const unsigned threadsAll = threadCount(ranges.size(), parallelBytes);
+            const unsigned workers = unsigned(std::min<size_t>({ size_t(threadsAll), DirectMaxWorkers, ranges.size() }));
+
+            const auto recordStats = [&]()
+            {
+                if(!stats)
+                    return;
+                stats->threads = workers;
+                stats->parallelBytes += parallelBytes;
+                stats->serialBytes = mSize - parallelBytes;
+            };
+
+            if(workers <= 1)
+            {
+                size_t parsed = 0;
+                bool success = true;
+                for(const auto & range : ranges)
+                {
+                    Result result = parseRange(mData, elements, range.begin, range.end);
+                    if(!result.ok)
+                    {
+                        success = false;
+                        break;
+                    }
+                    parsed++;
+                    success = consumeRange(std::move(result));
+                    if(!success)
+                        break;
+                }
+                if(stats)
+                    stats->chunks += parsed;
+                recordStats();
+                return success;
+            }
+
+            struct Slot
+            {
+                Result result;
+                std::atomic<bool> ready { false };
+            };
+            std::vector<Slot> slots(ranges.size());
+
+            std::atomic<size_t> parseNext(0);
+            std::atomic<size_t> consumed(0);
+            std::atomic<bool> aborted(false);
+            const size_t readAhead = workers;
+
+            const auto worker = [&]()
+            {
+                for(;;)
+                {
+                    const size_t index = parseNext.fetch_add(1, std::memory_order_relaxed);
+                    if(index >= slots.size() || aborted.load(std::memory_order_relaxed))
+                        return;
+                    while(!aborted.load(std::memory_order_relaxed) && index >= consumed.load(std::memory_order_relaxed) + readAhead)
+                        std::this_thread::yield();
+
+                    auto & range = ranges[index];
+                    slots[index].result = parseRange(mData, elements, range.begin, range.end);
+                    slots[index].ready.store(true, std::memory_order_release);
+                }
+            };
+
+            std::vector<std::thread> pool;
+            pool.reserve(workers);
+            for(unsigned i = 0; i < workers; i++)
+                pool.emplace_back(worker);
+
+            bool success = true;
+            size_t parsed = 0;
+            for(size_t i = 0; i < slots.size(); i++)
+            {
+                while(!slots[i].ready.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+
+                Result result = std::move(slots[i].result);
+                if(!result.ok)
+                {
+                    success = false;
+                    aborted.store(true, std::memory_order_relaxed);
+                }
+                else
+                {
+                    parsed++;
+                    success = consumeRange(std::move(result));
+                    if(!success)
+                        aborted.store(true, std::memory_order_relaxed);
+                }
+
+                consumed.store(i + 1, std::memory_order_release);
+                if(!success)
+                    break;
+            }
+
+            aborted.store(true, std::memory_order_relaxed);
+            consumed.store(slots.size(), std::memory_order_release);
+            for(auto & thread : pool)
+                thread.join();
+
+            if(stats)
+                stats->chunks += parsed;
+            recordStats();
+            return success;
+        }
+
     private:
         struct Span
         {
-            size_t valueBegin;
-            size_t valueEnd;
+            size_t valueBegin = 0;
+            size_t valueEnd = 0;
+            std::vector<Element> elements;
+            bool hasElements = false;
         };
 
         const char* mData = nullptr;

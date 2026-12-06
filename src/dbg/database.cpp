@@ -8,6 +8,7 @@
 #include "lz4/lz4file_memory.h"
 #include "jansson/json_parallel.h"
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include "console.h"
@@ -62,6 +63,25 @@ static uint64_t dbFileSize(const WString & pathW)
         size.QuadPart = 0;
     CloseHandle(hFile);
     return uint64_t(size.QuadPart);
+}
+
+/**
+\brief Whether the direct (non-jansson) loaders for the big tables are enabled.
+
+Defaults to on. X64DBG_DB_DIRECT_LOAD=0 forces the previous jansson chunk path;
+this exists so both paths can be A/B measured in one binary.
+*/
+static bool dbDirectLoadEnabled()
+{
+    static const bool enabled = []
+    {
+        char buffer[16] = "";
+        size_t required = 0;
+        if(getenv_s(&required, buffer, sizeof(buffer), "X64DBG_DB_DIRECT_LOAD") != 0)
+            return true;
+        return buffer[0] != '0';
+    }();
+    return enabled;
 }
 
 void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
@@ -442,27 +462,50 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
             {
                 DbProfiler::Zone zone("load.stream.functions");
                 DbCallbackBatcher batcher(true);
-                const bool ok = document.forEachChunk("autofunctions", [](JSON jsonValues)
+                bool ok = dbDirectLoadEnabled() && FunctionCacheLoadDirect(document, &jsonStats);
+                if(ok)
                 {
-                    FunctionCacheLoadArray(jsonValues);
-                    return true;
-                }, &jsonStats)
-                                && document.forEachChunk("functions", [](JSON jsonValues)
+                    DbProfiler::meta("json.directFunctions", 1);
+                }
+                else
                 {
-                    FunctionCacheLoadArray(jsonValues);
-                    return true;
-                }, &jsonStats);
+                    // Direct parsing is strict; any deviation reloads both tables
+                    // through jansson (entries already inserted are overwritten).
+                    DbProfiler::meta("json.directFunctions", 0);
+                    ok = document.forEachChunk("autofunctions", [](JSON jsonValues)
+                    {
+                        FunctionCacheLoadArray(jsonValues);
+                        return true;
+                    }, &jsonStats)
+                                 && document.forEachChunk("functions", [](JSON jsonValues)
+                    {
+                        FunctionCacheLoadArray(jsonValues);
+                        return true;
+                    }, &jsonStats);
+                }
                 if(!ok)
                     dputs(QT_TRANSLATE_NOOP("DBG", "\nFailed to load the function table!"));
             }
             {
                 DbProfiler::Zone zone("load.stream.xrefs");
                 DbCallbackBatcher batcher(true);
-                const bool ok = document.forEachChunk("xrefs", [](JSON jsonValues)
+                bool ok = dbDirectLoadEnabled() && XrefCacheLoadDirect(document, &jsonStats);
+                if(ok)
                 {
-                    XrefCacheLoadArray(jsonValues);
-                    return true;
-                }, &jsonStats);
+                    DbProfiler::meta("json.directXrefs", 1);
+                }
+                else
+                {
+                    DbProfiler::meta("json.directXrefs", 0);
+                    ok = document.forEachChunk("xrefs", [](JSON jsonValues)
+                    {
+                        XrefCacheLoadArray(jsonValues);
+                        return true;
+                    }, &jsonStats, [](size_t count)
+                    {
+                        XrefPrepareForLoad(count);
+                    });
+                }
                 if(!ok)
                     dputs(QT_TRANSLATE_NOOP("DBG", "\nFailed to load the cross-reference table!"));
             }
