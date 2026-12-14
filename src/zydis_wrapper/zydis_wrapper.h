@@ -11,6 +11,7 @@
 #include "Zydis/Zydis.h"
 #include <type_traits>
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 #define MAX_DISASM_BUFFER 16
@@ -34,25 +35,39 @@ public:
     // Decode without formatting the instruction text. The analysis passes only
     // need the decoded fields (size, mnemonic, operands, branch destination), so
     // skipping the formatter is a large speed-up for whole-module analysis.
-    // InstructionText()/OperandText() are not valid after Decode().
+    // InstructionText() stays valid after Decode(): it formats lazily on first use
+    // (and caches the result), so formatter cost is only paid when text is needed.
     bool Decode(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFER]);
     bool Decode(uint64_t addr, const unsigned char* data, size_t size);
     const ZydisDisassembledInstruction* GetInstr() const;
-    bool Success() const;
+    // Hot accessors used per instruction by the analysis passes. They are
+    // inlined (bodies unchanged from the former out-of-line versions) so a
+    // whole-module sweep does not pay a call + Success() check per operand.
+    bool Success() const { return mSuccess; }
     const char* RegName(ZydisRegister reg) const;
     std::string OperandText(uint8_t opindex) const;
-    uint8_t Size() const;
-    uint64_t Address() const;
-    bool IsFilling() const;
+    uint8_t Size() const { return mSuccess ? mInstr.info.length : 1; }
+    uint64_t Address() const { return mSuccess ? mAddr : 0; }
+    bool IsFilling() const
+    {
+        return mSuccess &&
+               (mInstr.info.mnemonic == ZYDIS_MNEMONIC_NOP ||
+                mInstr.info.mnemonic == ZYDIS_MNEMONIC_INT3);
+    }
     bool IsUnusual() const;
     bool IsNop() const;
     bool IsRepeated() const;
     bool IsPushPop() const;
-    ZydisMnemonic GetId() const;
+    ZydisMnemonic GetId() const { return mSuccess ? mInstr.info.mnemonic : ZYDIS_MNEMONIC_INVALID; }
     std::string InstructionText(bool replaceRipRelative = true) const;
-    uint8_t OpCount() const; // only visible
-    uint8_t TotalOpCount() const; // visible + hidden
-    const ZydisDecodedOperand & operator[](uint8_t index) const;
+    uint8_t OpCount() const { return mSuccess ? mInstr.info.operand_count_visible : 0; } // only visible
+    uint8_t TotalOpCount() const { return mSuccess ? mInstr.info.operand_count : 0; } // visible + hidden
+    const ZydisDecodedOperand & operator[](uint8_t index) const
+    {
+        if(!mSuccess || index >= mInstr.info.operand_count)
+            throw std::out_of_range("Operand out of range");
+        return mInstr.operands[index];
+    }
     std::string Mnemonic() const;
     const char* MemSizeName(size_t size) const;
     uint64_t BranchDestination() const;
@@ -142,7 +157,13 @@ public:
         BTAny          = std::underlying_type<BranchType>::type(-1)
     };
 
-    bool IsBranchType(std::underlying_type<BranchType>::type bt) const;
+    // The mnemonic switch that used to run on every IsBranchType() call is
+    // evaluated once per successful decode (see decodeInternal) and cached
+    // in mBranchType; this is now a single bit test.
+    bool IsBranchType(std::underlying_type<BranchType>::type bt) const
+    {
+        return mSuccess && (mBranchType & bt) != 0;
+    }
 
     enum VectorElementType : uint8_t
     {
@@ -169,6 +190,8 @@ private:
     uint64_t mAddr = 0;
     ZydisDisassembledInstruction mInstr;
     char mInstrText[200];
+    bool mFormatted = false; // mInstrText holds the formatted instruction (lazy format after Decode)
     bool mSuccess = false;
+    uint32_t mBranchType = 0; // BranchType bits for the last successful decode
     bool decodeInternal(uint64_t addr, const unsigned char* data, size_t size, bool format);
 };

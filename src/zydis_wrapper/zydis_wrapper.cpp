@@ -8,6 +8,11 @@
 #include <cstring>
 #include <cinttypes>
 
+namespace
+{
+    uint32_t branchTypeForInstruction(const ZydisDecodedInstruction & info);
+}
+
 static const char* ZydisMnemonicGetStringHook(ZydisMnemonic mnemonic)
 {
     switch(mnemonic)
@@ -65,6 +70,9 @@ Zydis::Zydis(bool disasm64)
 void Zydis::Reset(bool disasm64)
 {
     mSuccess = false;
+    mFormatted = false;
+    mInstrText[0] = '\0';
+    mBranchType = 0;
     mDisasm64 = disasm64;
 
     memset(&mInstr, 0, sizeof(mInstr));
@@ -122,6 +130,8 @@ bool Zydis::decodeInternal(uint64_t addr, const unsigned char* data, size_t size
 
     mAddr = addr;
     mSuccess = false;
+    mFormatted = false;
+    mBranchType = 0;
 
     // Decode instruction.
     if(!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&mDecoder, data, size, &mInstr.info, mInstr.operands)))
@@ -140,6 +150,7 @@ bool Zydis::decodeInternal(uint64_t addr, const unsigned char* data, size_t size
                              mAddr,
                              nullptr)))
             return false;
+        mFormatted = true;
     }
     else
         mInstrText[0] = '\0';
@@ -167,6 +178,7 @@ bool Zydis::decodeInternal(uint64_t addr, const unsigned char* data, size_t size
         }
     }
 
+    mBranchType = branchTypeForInstruction(mInstr.info);
     mSuccess = true;
     return true;
 }
@@ -184,11 +196,6 @@ const ZydisDisassembledInstruction* Zydis::GetInstr() const
     if(!Success())
         return nullptr;
     return &mInstr;
-}
-
-bool Zydis::Success() const
-{
-    return mSuccess;
 }
 
 const char* Zydis::RegName(ZydisRegister reg) const
@@ -242,53 +249,25 @@ std::string Zydis::OperandText(uint8_t opindex) const
     return buf;
 }
 
-uint8_t Zydis::Size() const
+namespace
 {
-    if(!Success())
-        return 1;
-    return GetInstr()->info.length;
-}
-
-uint64_t Zydis::Address() const
-{
-    if(!Success())
-        return 0;
-    return mAddr;
-}
-
-bool Zydis::IsFilling() const
-{
-    if(!Success())
-        return false;
-
-    switch(mInstr.info.mnemonic)
+    // BranchType bits for a decoded instruction. This is the former
+    // IsBranchType() mnemonic switch, evaluated once in decodeInternal()
+    // instead of on every IsRet()/IsJump()/IsCall()/IsLoop() query.
+    uint32_t branchTypeForInstruction(const ZydisDecodedInstruction & info)
     {
-    case ZYDIS_MNEMONIC_NOP:
-    case ZYDIS_MNEMONIC_INT3:
-        return true;
-    default:
-        return false;
-    }
-}
+        uint32_t ref = 0;
 
-bool Zydis::IsBranchType(std::underlying_type<BranchType>::type bt) const
-{
-    if(!Success())
-        return false;
-
-    std::underlying_type<BranchType>::type ref = 0;
-    const auto & op0 = mInstr.operands[0];
-
-    switch(mInstr.info.mnemonic)
+        switch(info.mnemonic)
     {
     case ZYDIS_MNEMONIC_RET:
-        ref = (mInstr.info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? BTFarRet : BTRet;
+        ref = (info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? Zydis::BTFarRet : Zydis::BTRet;
         break;
     case ZYDIS_MNEMONIC_CALL:
-        ref = (mInstr.info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? BTFarCall : BTCall;
+        ref = (info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? Zydis::BTFarCall : Zydis::BTCall;
         break;
     case ZYDIS_MNEMONIC_JMP:
-        ref = (mInstr.info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? BTFarJmp : BTUncondJmp;
+        ref = (info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? Zydis::BTFarJmp : Zydis::BTUncondJmp;
         break;
     case ZYDIS_MNEMONIC_JB:
     case ZYDIS_MNEMONIC_JBE:
@@ -311,61 +290,72 @@ bool Zydis::IsBranchType(std::underlying_type<BranchType>::type bt) const
     case ZYDIS_MNEMONIC_JRCXZ:
     case ZYDIS_MNEMONIC_JS:
     case ZYDIS_MNEMONIC_JZ:
-        ref = BTCondJmp;
+        ref = Zydis::BTCondJmp;
         break;
     case ZYDIS_MNEMONIC_SYSCALL:
     case ZYDIS_MNEMONIC_SYSENTER:
-        ref = BTSyscall;
+        ref = Zydis::BTSyscall;
         break;
     case ZYDIS_MNEMONIC_SYSRET:
     case ZYDIS_MNEMONIC_SYSEXIT:
-        ref = BTSysret;
+        ref = Zydis::BTSysret;
         break;
     case ZYDIS_MNEMONIC_INT:
-        ref = BTInt;
+        ref = Zydis::BTInt;
         break;
     case ZYDIS_MNEMONIC_INT3:
-        ref = BTInt3;
+        ref = Zydis::BTInt3;
         break;
     case ZYDIS_MNEMONIC_INT1:
-        ref = BTInt1;
+        ref = Zydis::BTInt1;
         break;
     case ZYDIS_MNEMONIC_IRET:
     case ZYDIS_MNEMONIC_IRETD:
     case ZYDIS_MNEMONIC_IRETQ:
-        ref = BTIret;
+        ref = Zydis::BTIret;
         break;
     case ZYDIS_MNEMONIC_XBEGIN:
-        ref = BTXbegin;
+        ref = Zydis::BTXbegin;
         break;
     case ZYDIS_MNEMONIC_XABORT:
-        ref = BTXabort;
+        ref = Zydis::BTXabort;
         break;
     case ZYDIS_MNEMONIC_RSM:
-        ref = BTRsm;
+        ref = Zydis::BTRsm;
         break;
     case ZYDIS_MNEMONIC_LOOP:
     case ZYDIS_MNEMONIC_LOOPE:
     case ZYDIS_MNEMONIC_LOOPNE:
-        ref = BTLoop;
+        ref = Zydis::BTLoop;
     default:
         ;
     }
 
-    return (bt & ref) != 0;
-}
-
-ZydisMnemonic Zydis::GetId() const
-{
-    if(!Success())
-        return ZYDIS_MNEMONIC_INVALID;
-    return mInstr.info.mnemonic;
-}
+        return ref;
+    }
+} // namespace
 
 std::string Zydis::InstructionText(bool replaceRipRelative) const
 {
     if(!Success())
         return "???";
+
+    if(!mFormatted)
+    {
+        // Lazy format: Decode() skipped the formatter, produce the text now (once) so
+        // whole-module sweeps that never read the text pay nothing for it.
+        auto* self = const_cast<Zydis*>(this);
+        if(ZYAN_SUCCESS(ZydisFormatterFormatInstruction(
+                            &self->mFormatter,
+                            &self->mInstr.info,
+                            self->mInstr.operands,
+                            self->mInstr.info.operand_count,
+                            self->mInstrText,
+                            sizeof(self->mInstrText),
+                            self->mAddr,
+                            nullptr)))
+            self->mFormatted = true;
+    }
 
     std::string result = mInstrText;
 
@@ -405,27 +395,6 @@ std::string Zydis::InstructionText(bool replaceRipRelative) const
     return result;
 }
 
-
-uint8_t Zydis::TotalOpCount() const
-{
-    if(!Success())
-        return 0;
-    return mInstr.info.operand_count;
-}
-
-uint8_t Zydis::OpCount() const
-{
-    if(!Success())
-        return 0;
-    return mInstr.info.operand_count_visible;
-}
-
-const ZydisDecodedOperand & Zydis::operator[](uint8_t index) const
-{
-    if(!Success() || index >= TotalOpCount())
-        throw std::out_of_range("Operand out of range");
-    return mInstr.operands[index];
-}
 
 bool Zydis::IsSafeNopRegOp(const ZydisDecodedOperand & op) const
 {

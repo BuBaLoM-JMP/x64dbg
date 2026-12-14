@@ -28,6 +28,7 @@ int RefFind(duint Address, duint Size, CBREF Callback, void* UserData, bool Sile
     char moduleName[MAX_MODULE_SIZE];
     duint scanStart, scanSize;
     REFINFO refInfo;
+    refInfo.rowCapacity = 0;
 
     if(type == CURRENT_REGION) // Search in current Region
     {
@@ -305,6 +306,9 @@ int RefFind(duint Address, duint Size, CBREF Callback, void* UserData, bool Sile
     else
         return 0;
 
+    // Trim the batched row capacity (see ensureRefRowCapacity in cmd-searching.cpp) to the
+    // exact result count before the final reload.
+    GuiReferenceSetRowCount(refInfo.refcount);
     GuiReferenceSetProgress(100);
     GuiReferenceReloadData();
     return refInfo.refcount;
@@ -328,33 +332,92 @@ int RefFindInRange(duint scanStart, duint scanSize, CBREF Callback, void* UserDa
     if(initCallBack)
         Callback(0, 0, &refInfo);
 
-    auto percentCount = scanSize / 500;
+    // Encode-map cache. EncodeMapGetType() resolves the segment through the memory map and
+    // the encode-map hash table (two locked lookups) on every call; invoking it for every
+    // instruction dominated the whole search. Resolve the segment's encode map once and
+    // index it directly while the sweep stays inside it. Segments without a map are cached
+    // negatively and re-checked after 1 MiB, in case analysis creates a map mid-scan.
+    struct EncodeTypeCache
+    {
+        uint8_t* buffer = nullptr; // reference-counted via EncodeMapGetBuffer/ReleaseBuffer
+        duint base = 0;
+        duint end = 0; // cached answers are valid for addresses in [base, end)
+        duint recheckAt = 0; // negative cache: re-resolve at (or after) this address
 
-    //concurrency::parallel_for(duint (0), scanSize, [&](duint i)
+        ~EncodeTypeCache()
+        {
+            if(buffer)
+                EncodeMapReleaseBuffer(buffer);
+        }
+
+        ENCODETYPE typeAt(duint addr)
+        {
+            if(addr >= base && addr < end && addr < recheckAt)
+                return buffer ? ENCODETYPE(buffer[addr - base]) : enc_unknown;
+
+            if(buffer)
+            {
+                EncodeMapReleaseBuffer(buffer);
+                buffer = nullptr;
+            }
+            base = 0;
+            end = 0;
+            recheckAt = 0;
+
+            duint segSize = 0;
+            duint segBase = MemFindBaseAddr(addr, &segSize);
+            if(!segBase || !segSize)
+                return EncodeMapGetType(addr, 0); // no segment: keep the original lookup
+
+            duint mapSize = 0;
+            uint8_t* mapBuffer = (uint8_t*)EncodeMapGetBuffer(addr, &mapSize, false);
+            base = segBase;
+            if(mapBuffer && mapSize)
+            {
+                buffer = mapBuffer;
+                end = segBase + std::min(mapSize, segSize);
+                recheckAt = end;
+                return ENCODETYPE(buffer[addr - base]);
+            }
+
+            // No encode map for this segment: every address in it reports enc_unknown.
+            end = segBase + segSize;
+            recheckAt = std::min(end, addr + (duint)(1 << 20));
+            return enc_unknown;
+        }
+    };
+    EncodeTypeCache encodeCache;
+
+    const unsigned char* scanData = data();
+    int lastPercent = -1;
+    duint addr = scanStart;
     for(duint i = 0; i < scanSize;)
     {
-        // Print the progress every percent
-        if((i % percentCount) == 0)
+        // Report progress only when the integer percent actually changes. (The old
+        // "i % percentCount" test fired irregularly and divided by zero for scanSize < 500.)
+        int percent = int((i * 100) / scanSize);
+        if(percent != lastPercent)
         {
-            // Percent = (current / total) * 100
-            // Integer = floor(percent)
-            int percent = (int)floor(((float)i / (float)scanSize) * 100.0f);
-
+            lastPercent = percent;
             cbUpdateProgress(percent);
         }
 
-        // Disassemble the instruction
-        int disasmMaxSize = std::min(MAX_DISASM_BUFFER, (int)(scanSize - i)); // Prevent going past the boundary
+        // Disassemble the instruction. Prevent going past the boundary. When the caller does
+        // not need formatted text, Decode() skips the Zydis formatter entirely;
+        // InstructionText() still works afterwards (it formats lazily) for the rare
+        // callback fallbacks that display a result.
+        int disasmMaxSize = std::min(MAX_DISASM_BUFFER, (int)(scanSize - i));
         int disasmLen = 1;
 
-        auto type = EncodeMapGetType(scanStart, 0);
+        auto type = encodeCache.typeAt(addr);
         switch(type)
         {
         case enc_unknown:
         case enc_code:
         case enc_junk:
         case enc_middle:
-            if(zydis.Disassemble(scanStart, data() + i, disasmMaxSize))
+            if(disasmText ? zydis.Disassemble(addr, scanData + i, disasmMaxSize)
+                         : zydis.Decode(addr, scanData + i, disasmMaxSize))
             {
                 BASIC_INSTRUCTION_INFO basicinfo;
                 fillbasicinfo(&zydis, &basicinfo, disasmText);
@@ -370,7 +433,9 @@ int RefFindInRange(duint scanStart, duint scanSize, CBREF Callback, void* UserDa
             break;
         }
 
-        scanStart += disasmLen;
+        if(disasmLen < 1)
+            disasmLen = 1;
+        addr += disasmLen;
         i += disasmLen;
     }
 

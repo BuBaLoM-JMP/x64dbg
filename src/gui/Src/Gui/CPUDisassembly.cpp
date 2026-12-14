@@ -1971,8 +1971,17 @@ void CPUDisassembly::findCommandSlot()
 
     if(!DbgFunctions()->Assemble(mMemPage->getBase() + mMemPage->getSize() / 2, dest, &asmsize, mLineEdit.editText.toUtf8().constData(), error))
     {
-        SimpleErrorBox(this, tr("Error!"), tr("Failed to assemble instruction \"") + mLineEdit.editText + "\" (" + error + ")");
-        return;
+        // A bare mnemonic ("jmp", "call", ...) cannot be assembled (missing operands), but
+        // it is a valid findasm query: match every instruction with that mnemonic. Let the
+        // debugger command handle single-token queries (it reports unknown mnemonics in
+        // the log); only reject clearly malformed multi-token input here.
+        QString trimmed = mLineEdit.editText.trimmed();
+        bool singleToken = !trimmed.isEmpty() && !trimmed.contains(' ') && !trimmed.contains('\t');
+        if(!singleToken)
+        {
+            SimpleErrorBox(this, tr("Error!"), tr("Failed to assemble instruction \"") + mLineEdit.editText + "\" (" + error + ")");
+            return;
+        }
     }
 
     QString addrText = ToPtrString(va);

@@ -10,6 +10,7 @@ struct REFINFO
     int refcount;
     void* userinfo;
     const char* name;
+    int rowCapacity; // rows already allocated in the reference view (batched row growing)
 };
 
 typedef enum

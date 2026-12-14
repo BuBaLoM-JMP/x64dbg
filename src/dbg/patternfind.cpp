@@ -1,8 +1,13 @@
 #include "patternfind.h"
+#include "patternfind_avx2.h"
 #include <vector>
 #include <algorithm>
 #include <memory>
 #include <cstring>
+#include <cstdlib>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 // The x64 build always has SSE2 and the x86 build has it as long as the compiler is allowed to
 // emit it (/arch:SSE2, which is the MSVC default). Everything below has a scalar fallback, so the
@@ -14,6 +19,10 @@
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
+// The AVX2 kernels live in patternfind_avx2.cpp, its own translation unit so it can be built
+// with /arch:AVX2 without raising the baseline of this file. Only MSVC x86/x64 builds dispatch
+// to them (guarded by a cached CPUID check); other targets keep the SSE2/scalar kernels.
+#define PATTERNFIND_AVX2_DISPATCH
 #endif
 
 using namespace std;
@@ -135,13 +144,9 @@ namespace
 {
 
 // One constrained byte of the pattern. mask == 0xFF is a fully literal byte, mask == 0x00 is a
-// wildcard (ignored) and everything else is a partially masked (nibble) byte.
-struct PatternNeedle
-{
-    unsigned char data;
-    unsigned char mask;
-    size_t offset;
-};
+// wildcard (ignored) and everything else is a partially masked (nibble) byte. The layout is
+// shared with the AVX2 translation unit (patternfind_avx2.h).
+typedef PatternfindAvx2Needle PatternNeedle;
 
 // Patterns with up to this many constrained bytes do not allocate at all.
 const size_t PATTERNFIND_STACK_NEEDLES = 64;
@@ -394,13 +399,18 @@ static PATTERNFIND_INLINE bool patterfindVerifySse2(const PreparedPattern & prep
 // anchors match are verified, which is 256 times fewer candidates than a single anchor.
 // VectorVerify selects the 16 byte pattern compare for the candidate verification; it requires
 // patternSize() <= 16 and the caller has to keep the candidate 16 bytes away from the end.
-template<bool MaskedAnchor, bool MaskedSecond, bool VectorVerify>
-static size_t patterfindScanSse2Dual(const PreparedPattern & prepared, const unsigned char* data, size_t last, size_t datasize)
+// Collect appends every verified match to *outOffsets (stopping at maxOut) and returns the count
+// appended; otherwise the first verified match (or -1) is returned.
+template<bool MaskedAnchor, bool MaskedSecond, bool VectorVerify, bool Collect>
+static size_t patterfindScanSse2Dual(const PreparedPattern & prepared, const unsigned char* data, size_t last, size_t datasize, std::vector<size_t>* outOffsets, size_t maxOut)
 {
     const PatternNeedle & anchor = prepared.getNeedles()[prepared.getAnchor()];
     const PatternNeedle & second = prepared.getNeedles()[prepared.getSecondAnchor()];
     const size_t anchorOffset = anchor.offset;
     const size_t secondOffset = second.offset;
+    // With exactly two needles the anchors are all of them: a candidate that passed both
+    // anchor checks has already been verified, so the verifier can be skipped entirely.
+    const bool trivialVerify = prepared.getNeedleCount() == 2;
     const __m128i anchorValue = _mm_set1_epi8((char)anchor.data);
     const __m128i anchorMask = _mm_set1_epi8((char)anchor.mask);
     const __m128i secondValue = _mm_set1_epi8((char)second.data);
@@ -412,7 +422,7 @@ static size_t patterfindScanSse2Dual(const PreparedPattern & prepared, const uns
     if(vectorized)
     {
         maxVectorStart = last - 15;
-        if(VectorVerify)
+        if(VectorVerify && !trivialVerify)
         {
             if(datasize >= 31)
             {
@@ -424,6 +434,8 @@ static size_t patterfindScanSse2Dual(const PreparedPattern & prepared, const uns
         }
     }
 
+    const size_t base = Collect ? outOffsets->size() : 0;
+    size_t count = base;
     if(vectorized)
     {
         // Align the first load; the positions in front of it are checked one by one.
@@ -434,8 +446,14 @@ static size_t patterfindScanSse2Dual(const PreparedPattern & prepared, const uns
         for(; i < prologueEnd; i++)
         {
             if((data[i + anchorOffset] & anchor.mask) == anchor.data && (data[i + secondOffset] & second.mask) == second.data
-               && patterfindVerifyScalar(prepared, data + i))
-                return i;
+               && (trivialVerify || patterfindVerifyScalar(prepared, data + i)))
+            {
+                if(!Collect)
+                    return i;
+                outOffsets->push_back(i);
+                if(++count >= maxOut)
+                    return count - base;
+            }
         }
 
         for(; i <= maxVectorStart; i += 16)
@@ -451,18 +469,38 @@ static size_t patterfindScanSse2Dual(const PreparedPattern & prepared, const uns
             {
                 size_t position = i + patterfindCtz(bits);
                 bits &= bits - 1;
-                if(VectorVerify ? patterfindVerifySse2(prepared, data + position) : patterfindVerifyScalar(prepared, data + position))
-                    return position;
+                if(trivialVerify || (VectorVerify ? patterfindVerifySse2(prepared, data + position) : patterfindVerifyScalar(prepared, data + position)))
+                {
+                    if(!Collect)
+                        return position;
+                    outOffsets->push_back(position);
+                    if(++count >= maxOut)
+                        return count - base;
+                }
             }
         }
     }
-    return patterfindScanScalar(prepared, data, i, last);
+
+    for(; i <= last; i++)
+    {
+        if((data[i + anchorOffset] & anchor.mask) == anchor.data && (data[i + secondOffset] & second.mask) == second.data
+           && (trivialVerify || patterfindVerifyScalar(prepared, data + i)))
+        {
+            if(!Collect)
+                return i;
+            outOffsets->push_back(i);
+            if(++count >= maxOut)
+                break;
+        }
+    }
+    return Collect ? count - base : (size_t)-1;
 }
 
 // Scans for a single anchor byte. Used for patterns that only have one constrained byte (the
-// verifier then reduces to that same compare).
-template<bool MaskedAnchor>
-static size_t patterfindScanSse2Single(const PreparedPattern & prepared, const unsigned char* data, size_t last, size_t datasize)
+// verifier then reduces to that same compare). Collect appends every hit to *outOffsets
+// (stopping at maxOut) and returns the count appended; otherwise the first hit (or -1).
+template<bool MaskedAnchor, bool Collect>
+static size_t patterfindScanSse2Single(const PreparedPattern & prepared, const unsigned char* data, size_t last, std::vector<size_t>* outOffsets, size_t maxOut)
 {
     const PatternNeedle & anchor = prepared.getNeedles()[prepared.getAnchor()];
     const size_t anchorOffset = anchor.offset;
@@ -470,6 +508,8 @@ static size_t patterfindScanSse2Single(const PreparedPattern & prepared, const u
     const __m128i anchorMask = _mm_set1_epi8((char)anchor.mask);
 
     size_t i = 0;
+    const size_t base = Collect ? outOffsets->size() : 0;
+    size_t count = base;
     if(last >= 15)
     {
         const size_t maxVectorStart = last - 15;
@@ -479,7 +519,13 @@ static size_t patterfindScanSse2Single(const PreparedPattern & prepared, const u
         for(; i < prologue; i++)
         {
             if((data[i + anchorOffset] & anchor.mask) == anchor.data)
-                return i;
+            {
+                if(!Collect)
+                    return i;
+                outOffsets->push_back(i);
+                if(++count >= maxOut)
+                    return count - base;
+            }
         }
         for(; i <= maxVectorStart; i += 16)
         {
@@ -487,16 +533,35 @@ static size_t patterfindScanSse2Single(const PreparedPattern & prepared, const u
             if(MaskedAnchor)
                 bytes = _mm_and_si128(bytes, anchorMask);
             unsigned bits = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(bytes, anchorValue));
-            if(bits)
-                return i + patterfindCtz(bits);
+            if(!Collect)
+            {
+                if(bits)
+                    return i + patterfindCtz(bits);
+            }
+            else
+            {
+                while(bits)
+                {
+                    outOffsets->push_back(i + patterfindCtz(bits));
+                    bits &= bits - 1;
+                    if(++count >= maxOut)
+                        return count - base;
+                }
+            }
         }
     }
     for(; i <= last; i++)
     {
         if((data[i + anchorOffset] & anchor.mask) == anchor.data)
-            return i;
+        {
+            if(!Collect)
+                return i;
+            outOffsets->push_back(i);
+            if(++count >= maxOut)
+                break;
+        }
     }
-    return -1;
+    return Collect ? count - base : (size_t)-1;
 }
 
 #endif // PATTERNFIND_SSE2
@@ -565,14 +630,50 @@ static PATTERNFIND_NOINLINE size_t patterfindDirect(const unsigned char* data, s
 
 } // namespace
 
-static size_t patternfindPrepared(const unsigned char* data, size_t datasize, const PreparedPattern& prepared)
+#if defined(PATTERNFIND_SSE2)
+// Runtime routing to the templated SSE2 kernels: masked anchors and the vector verifier are
+// compile-time switches, collect mode appends to *outOffsets instead of returning the first hit.
+template<bool Collect>
+static size_t patterfindScanSse2Dispatch(const PreparedPattern & prepared, const unsigned char* data, size_t datasize, size_t last, std::vector<size_t>* outOffsets, size_t maxOut)
 {
+    const PatternNeedle* needles = prepared.getNeedles();
+    const bool maskedAnchor = needles[prepared.getAnchor()].mask != 0xFF;
+    if(prepared.hasSecond())
+    {
+        const bool maskedSecond = needles[prepared.getSecondAnchor()].mask != 0xFF;
+        const bool vectorVerify = prepared.patternSize() <= PATTERNFIND_VERIFY_BYTES;
+        if(maskedAnchor)
+            return maskedSecond
+                   ? (vectorVerify ? patterfindScanSse2Dual<true, true, true, Collect>(prepared, data, last, datasize, outOffsets, maxOut)
+                      : patterfindScanSse2Dual<true, true, false, Collect>(prepared, data, last, datasize, outOffsets, maxOut))
+                   : (vectorVerify ? patterfindScanSse2Dual<true, false, true, Collect>(prepared, data, last, datasize, outOffsets, maxOut)
+                      : patterfindScanSse2Dual<true, false, false, Collect>(prepared, data, last, datasize, outOffsets, maxOut));
+        return maskedSecond
+               ? (vectorVerify ? patterfindScanSse2Dual<false, true, true, Collect>(prepared, data, last, datasize, outOffsets, maxOut)
+                  : patterfindScanSse2Dual<false, true, false, Collect>(prepared, data, last, datasize, outOffsets, maxOut))
+               : (vectorVerify ? patterfindScanSse2Dual<false, false, true, Collect>(prepared, data, last, datasize, outOffsets, maxOut)
+                  : patterfindScanSse2Dual<false, false, false, Collect>(prepared, data, last, datasize, outOffsets, maxOut));
+    }
+    return maskedAnchor ? patterfindScanSse2Single<true, Collect>(prepared, data, last, outOffsets, maxOut)
+           : patterfindScanSse2Single<false, Collect>(prepared, data, last, outOffsets, maxOut);
+}
+#endif // PATTERNFIND_SSE2
+
+// outOffsets == nullptr: first match (or -1). Otherwise appends every match (at most maxOut
+// entries in total) and returns how many were appended by this call.
+static size_t patternfindPreparedScan(const PreparedPattern & prepared, const unsigned char* data, size_t datasize, std::vector<size_t>* outOffsets, size_t maxOut)
+{
+    const bool collect = outOffsets != nullptr;
     if(!prepared.canMatch() || datasize < prepared.patternSize())
-        return (size_t)-1;
+        return collect ? 0 : (size_t)-1;
     const size_t last = datasize - prepared.patternSize();
     const PatternNeedle* needles = prepared.getNeedles();
     const size_t needleCount = prepared.getNeedleCount();
-    if(needleCount == 1 && needles[0].mask == 0xFF)
+
+    // A single fully literal needle in first-match mode is exactly what std::find (SIMD memchr
+    // on MSVC) is for. Collect mode uses the single-anchor kernels below instead: restarting
+    // std::find for every match pays a call setup per occurrence.
+    if(needleCount == 1 && needles[0].mask == 0xFF && !collect)
     {
         const size_t mid = needles[0].offset;
         const unsigned char* begin = data + mid;
@@ -582,29 +683,57 @@ static size_t patternfindPrepared(const unsigned char* data, size_t datasize, co
             return (size_t)-1;
         return (size_t)(found - data) - mid;
     }
-#if defined(PATTERNFIND_SSE2)
-    const bool maskedAnchor = needles[prepared.getAnchor()].mask != 0xFF;
-    if(prepared.hasSecond())
+#if defined(PATTERNFIND_AVX2_DISPATCH)
+    // AVX2 kernels (own translation unit, compiled with /arch:AVX2): twice the bytes per
+    // iteration of the SSE2 kernels. The call and vzeroupper transition only pay off above a
+    // few hundred bytes; below that the SSE2 kernels are just as fast. patternfindHasAvx2
+    // caches the CPUID result, so the check is a single load after the first call.
+    if(datasize >= 512 && patternfindHasAvx2())
     {
-        const bool maskedSecond = needles[prepared.getSecondAnchor()].mask != 0xFF;
-        const bool vectorVerify = prepared.patternSize() <= PATTERNFIND_VERIFY_BYTES;
-        if(maskedAnchor)
-            return maskedSecond
-                   ? (vectorVerify ? patterfindScanSse2Dual<true, true, true>(prepared, data, last, datasize)
-                      : patterfindScanSse2Dual<true, true, false>(prepared, data, last, datasize))
-                   : (vectorVerify ? patterfindScanSse2Dual<true, false, true>(prepared, data, last, datasize)
-                      : patterfindScanSse2Dual<true, false, false>(prepared, data, last, datasize));
-        return maskedSecond
-               ? (vectorVerify ? patterfindScanSse2Dual<false, true, true>(prepared, data, last, datasize)
-                  : patterfindScanSse2Dual<false, true, false>(prepared, data, last, datasize))
-               : (vectorVerify ? patterfindScanSse2Dual<false, false, true>(prepared, data, last, datasize)
-                  : patterfindScanSse2Dual<false, false, false>(prepared, data, last, datasize));
+        PatternfindAvx2Params params;
+        params.data = data;
+        params.last = last;
+        params.datasize = datasize;
+        params.needles = needles;
+        params.needleCount = needleCount;
+        params.anchor = prepared.getAnchor();
+        params.secondAnchor = prepared.getSecondAnchor();
+        params.verifyData = prepared.getVerifyData();
+        params.verifyMask = prepared.getVerifyMask();
+        params.vectorVerify = prepared.patternSize() <= PATTERNFIND_VERIFY_BYTES;
+        params.verifyTrivial = needleCount == 2;
+        params.outOffsets = outOffsets;
+        params.maxOut = maxOut;
+        if(prepared.hasSecond())
+            return patternfindScanAvx2Dual(params);
+        return patternfindScanAvx2Single(params); // needleCount == 1: anchor is the only needle
     }
-    return maskedAnchor ? patterfindScanSse2Single<true>(prepared, data, last, datasize)
-           : patterfindScanSse2Single<false>(prepared, data, last, datasize);
+#endif
+#if defined(PATTERNFIND_SSE2)
+    return collect ? patterfindScanSse2Dispatch<true>(prepared, data, datasize, last, outOffsets, maxOut)
+           : patterfindScanSse2Dispatch<false>(prepared, data, datasize, last, outOffsets, maxOut);
 #else
+    if(collect)
+    {
+        // No vector kernels on this target: restart the scalar first-match scan per hit.
+        size_t cursor = 0;
+        while(cursor <= last && outOffsets->size() < maxOut)
+        {
+            const size_t relative = patternfindPreparedScan(prepared, data + cursor, datasize - cursor, nullptr, 0);
+            if(relative == (size_t)-1)
+                break;
+            outOffsets->push_back(cursor + relative);
+            cursor += relative + 1; // also allow overlapping matches
+        }
+        return outOffsets->size();
+    }
     return patterfindScanScalar(prepared, data, 0, last);
 #endif
+}
+
+static size_t patternfindPrepared(const unsigned char* data, size_t datasize, const PreparedPattern& prepared)
+{
+    return patternfindPreparedScan(prepared, data, datasize, nullptr, 0);
 }
 
 size_t patternfind(const unsigned char* data, size_t datasize, const std::vector<PatternByte>& pattern)
@@ -621,8 +750,6 @@ void patternfindAll(const unsigned char* data, size_t datasize, const std::vecto
     if(maxresults == 0 || pattern.empty() || datasize < pattern.size())
         return;
 
-    // Keep one prepared object and advance over the buffer. patternfind() rebuilds
-    // preparation state for each occurrence; this loop avoids that repeated setup.
     if(datasize <= 96)
     {
         size_t cursor = 0;
@@ -640,16 +767,234 @@ void patternfindAll(const unsigned char* data, size_t datasize, const std::vecto
     PreparedPattern prepared(pattern);
     if(!prepared.canMatch())
         return;
-    const size_t patternSize = prepared.patternSize();
-    size_t cursor = 0;
-    while(cursor <= datasize - patternSize && offsets.size() < maxresults)
+
+    // One streaming pass collects every match (overlapping included). Restarting the scan
+    // after each hit redoes the alignment prologue and kernel setup per occurrence, which
+    // dominates when matches are dense; the collect kernels just continue down the buffer.
+    offsets.reserve(maxresults < ((size_t)1 << 20) ? maxresults : ((size_t)1 << 20));
+    patternfindPreparedScan(prepared, data, datasize, &offsets, maxresults);
+}
+
+// Parallel collect thresholds: below 16 MiB a sequential AVX2 scan finishes in well under a
+// millisecond and thread launch (~0.3 ms) would dominate; chunks are kept at 4 MiB or larger
+// so the per-thread kernel setup stays negligible next to the scan itself.
+static const size_t PATTERNFIND_PARALLEL_MIN = (size_t)16 * 1024 * 1024;
+static const size_t PATTERNFIND_PARALLEL_CHUNK = (size_t)4 * 1024 * 1024;
+
+static unsigned patternfindResolveThreads(size_t datasize, size_t requested)
+{
+    if(datasize < PATTERNFIND_PARALLEL_MIN)
+        return 1;
+
+    unsigned threads;
+    if(requested != 0 && requested != 1)
     {
-        const size_t relative = patternfindPrepared(data + cursor, datasize - cursor, prepared);
-        if(relative == (size_t)-1)
-            break;
-        const size_t match = cursor + relative;
-        offsets.push_back(match);
-        cursor = match + 1; //also allow overlapping matches
+        threads = (unsigned)min(requested, (size_t)64);
+    }
+    else if(requested == 1)
+    {
+        return 1;
+    }
+    else
+    {
+        // Environment override, parsed once: X64DBG_PATTERNFIND_THREADS=1 forces the
+        // sequential kernel (useful to A/B or to work around thread restrictions).
+        static const unsigned envThreads = []()
+        {
+            char buffer[16] = "";
+            const char* text = nullptr;
+#if defined(_MSC_VER)
+            size_t required = 0;
+            if(getenv_s(&required, buffer, sizeof(buffer), "X64DBG_PATTERNFIND_THREADS") != 0 || !buffer[0])
+                return 0u;
+            text = buffer;
+#else
+            text = getenv("X64DBG_PATTERNFIND_THREADS");
+            if(!text || !*text)
+                return 0u;
+#endif
+            char* end = nullptr;
+            long value = strtol(text, &end, 10);
+            if(end == text || value < 1)
+                return 0u;
+            if(value > 64)
+                value = 64;
+            return (unsigned)value;
+        }();
+
+        if(envThreads)
+        {
+            threads = envThreads;
+        }
+        else
+        {
+            threads = std::thread::hardware_concurrency();
+            if(threads == 0)
+                threads = 4;
+            if(threads > 16)
+                threads = 16;
+        }
+    }
+
+    while(threads > 1 && datasize / threads < PATTERNFIND_PARALLEL_CHUNK)
+        threads--;
+    return threads;
+}
+
+unsigned patternfindSearchThreadCount(size_t datasize)
+{
+    return patternfindResolveThreads(datasize, 0);
+}
+
+void patternfindAllParallel(const unsigned char* data, size_t datasize, const std::vector<PatternByte> & pattern, std::vector<size_t> & offsets, size_t maxresults, size_t threadCount)
+{
+    offsets.clear();
+    if(maxresults == 0 || pattern.empty() || datasize < pattern.size())
+        return;
+
+    const unsigned threads = patternfindResolveThreads(datasize, threadCount);
+    if(threads <= 1)
+    {
+        patternfindAll(data, datasize, pattern, offsets, maxresults);
+        return;
+    }
+
+    PreparedPattern prepared(pattern);
+    if(!prepared.canMatch())
+        return;
+
+    const size_t patSize = pattern.size();
+    const size_t matchStarts = datasize - patSize + 1;
+
+    // Work-queue of chunks (16 per worker): many small chunks balance hybrid P/E-core
+    // machines and bound the overshoot when maxresults is reached early. A chunk scans the
+    // slice [begin, end + patSize) so matches starting in the last patSize-1 bytes of the
+    // chunk are seen whole; the prepared scan's own last-start bound keeps reported matches
+    // inside [begin, end), so chunks never double-report and the merge order is sequential.
+    size_t chunkSize = (matchStarts + (size_t)threads * 16 - 1) / ((size_t)threads * 16);
+    chunkSize = (chunkSize + 0xFFF) & ~(size_t)0xFFF;
+    if(chunkSize < (size_t)256 * 1024)
+        chunkSize = (size_t)256 * 1024;
+    if(patSize > chunkSize && patSize < matchStarts)
+        chunkSize = patSize; // keep slice overlap (patSize per chunk) negligible
+    if(chunkSize == 0)
+        chunkSize = 0x1000;
+
+    struct alignas(64) Chunk
+    {
+        size_t begin = 0;
+        size_t end = 0; // exclusive bound for match starts
+        std::vector<size_t> offsets;
+        bool done = false; // scanned successfully
+        bool failed = false; // scan threw; must be re-run on the calling thread
+    };
+    std::vector<Chunk> chunks;
+    for(size_t begin = 0; begin < matchStarts; begin += chunkSize)
+    {
+        Chunk chunk;
+        chunk.begin = begin;
+        chunk.end = min(begin + chunkSize, matchStarts);
+        chunks.push_back(std::move(chunk));
+    }
+    if(chunks.empty())
+        return;
+
+    auto scanChunk = [&](Chunk & chunk)
+    {
+        const size_t sliceEnd = min(datasize, chunk.end + patSize - 1);
+        chunk.offsets.clear();
+        patternfindPreparedScan(prepared, data + chunk.begin, sliceEnd - chunk.begin, &chunk.offsets, maxresults);
+        for(size_t & offset : chunk.offsets)
+            offset += chunk.begin;
+        chunk.done = true;
+    };
+
+    // Watermark early exit: once the completed chunk prefix alone reaches maxresults, the
+    // in-order result set is final and unstarted chunks are skipped (in-flight chunks still
+    // finish; the merge truncates). This keeps dense-match/small-cap searches from scanning
+    // the whole buffer, like the sequential kernel's early stop.
+    std::atomic<size_t> nextChunk(0);
+    std::atomic<bool> stopRequested(false);
+    std::mutex watermarkMutex;
+    std::vector<char> chunkFinished(chunks.size(), 0);
+    std::vector<size_t> chunkFound(chunks.size(), 0);
+    size_t watermark = 0;
+    size_t watermarkFound = 0;
+
+    auto workerBody = [&]()
+    {
+        while(!stopRequested.load(std::memory_order_relaxed))
+        {
+            size_t index = nextChunk.fetch_add(1, std::memory_order_relaxed);
+            if(index >= chunks.size())
+                break;
+            Chunk & chunk = chunks[index];
+            bool scanned = false;
+            try
+            {
+                scanChunk(chunk);
+                scanned = true;
+            }
+            catch(...)
+            {
+                // Re-run on the calling thread after the join; the watermark stalls here
+                // (conservative) until then.
+                chunk.failed = true;
+            }
+            if(scanned)
+            {
+                std::lock_guard<std::mutex> lock(watermarkMutex);
+                chunkFinished[index] = 1;
+                chunkFound[index] = chunk.offsets.size();
+                while(watermark < chunks.size() && chunkFinished[watermark])
+                {
+                    watermarkFound += chunkFound[watermark];
+                    watermark++;
+                }
+                if(watermarkFound >= maxresults)
+                    stopRequested.store(true, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(threads);
+    for(unsigned i = 1; i < threads; i++)
+    {
+        try
+        {
+            workers.emplace_back(workerBody);
+        }
+        catch(...)
+        {
+            break; // fewer workers; the calling thread still drains the queue
+        }
+    }
+
+    workerBody();
+    for(auto & worker : workers)
+    {
+        if(worker.joinable())
+            worker.join();
+    }
+    // Chunks never started (early stop) stay empty and contribute nothing to the merge;
+    // only chunks whose scan threw are re-run here (exceptions propagate to the caller,
+    // matching the sequential kernel's behaviour).
+    for(auto & chunk : chunks)
+    {
+        if(chunk.failed)
+            scanChunk(chunk);
+    }
+
+    offsets.reserve(min(maxresults, (size_t)1 << 20));
+    for(auto & chunk : chunks)
+    {
+        for(size_t offset : chunk.offsets)
+        {
+            if(offsets.size() >= maxresults)
+                return;
+            offsets.push_back(offset);
+        }
     }
 }
 

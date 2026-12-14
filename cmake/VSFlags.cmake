@@ -93,3 +93,14 @@ if(CMAKE_RC_COMPILER MATCHES "[\\\\/]llvm-rc(.exe)?$")
     # https://stackoverflow.com/a/38346103/1806760
     set(CMAKE_RC_COMPILE_OBJECT "<CMAKE_RC_COMPILER> /C 65001 /fo<OBJECT> <SOURCE>")
 endif()
+
+# patternfind_avx2.cpp holds the AVX2 pattern-search kernels and must be built with
+# /arch:AVX2: without it MSVC spills the YMM broadcast constants and emits vzeroupper
+# transitions inside the scan loop, which measured slower than the SSE2 kernel in
+# patternfind.cpp. The rest of the dbg target keeps the default baseline; patternfind.cpp
+# dispatches here only after a runtime CPUID check, and the TU reports "no AVX2" when
+# __AVX2__ is not defined (see patternfindHasAvx2), so old CPUs keep the SSE2 path.
+if(MSVC)
+    set_source_files_properties("${PROJECT_SOURCE_DIR}/src/dbg/patternfind_avx2.cpp"
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()

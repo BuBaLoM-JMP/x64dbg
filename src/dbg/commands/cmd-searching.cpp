@@ -12,6 +12,7 @@
 #include "symbolinfo.h"
 
 #include <ObjBase.h>
+#include <unordered_set>
 
 static int maxFindResults = 5000;
 
@@ -199,23 +200,25 @@ bool cbInstrFindAll(int argc, char* argv[])
     SearchTimer ticks;
     int refCount = 0;
     std::vector<size_t> offsets;
-    patternfindAll(data() + start, find_size, searchpattern, offsets, maxFindResults);
+    patternfindAllParallel(data() + start, find_size, searchpattern, offsets, maxFindResults, 0);
+    // One row-count update for the whole result set (previously one per row, each queuing a
+    // GUI-thread invocation). The &data& column is formatted from the buffer already read
+    // above instead of a fresh MemRead per result.
+    GuiReferenceSetRowCount((int)offsets.size());
     for(size_t offset : offsets)
     {
         const duint result = addr + offset;
         char msg[GUI_MAX_DISASSEMBLY_SIZE] = "";
         sprintf_s(msg, "%p", (void*)result);
-        GuiReferenceSetRowCount(refCount + 1);
         GuiReferenceSetCellContent(refCount, 0, msg);
         if(findData)
         {
-            Memory<unsigned char*> printData(searchpattern.size(), "cbInstrFindAll:printData");
-            MemRead(result, printData(), printData.size());
-            for(size_t j = 0, k = 0; j < printData.size(); j++)
+            const unsigned char* bytes = data() + start + offset;
+            for(size_t j = 0, k = 0; j < searchpattern.size(); j++)
             {
                 if(j)
                     k += sprintf_s(msg + k, sizeof(msg) - k, " ");
-                k += sprintf_s(msg + k, sizeof(msg) - k, "%.2X", printData()[j]);
+                k += sprintf_s(msg + k, sizeof(msg) - k, "%.2X", bytes[j]);
             }
         }
         else
@@ -272,6 +275,8 @@ bool cbInstrFindAllMem(int argc, char* argv[])
     }
 
     SHARED_ACQUIRE(LockMemoryPages);
+    // One shared LockModules acquisition for the whole page scan instead of one per page.
+    SharedSectionLocker<LockModules> modulesLock;
     std::vector<SimplePage> searchPages;
     for(auto & itr : memoryPages)
     {
@@ -281,7 +286,6 @@ bool cbInstrFindAllMem(int argc, char* argv[])
         SimplePage page(duint(itr.second.mbi.BaseAddress), itr.second.mbi.RegionSize);
         if(moduleFindType != CURRENT_REGION)
         {
-            SHARED_ACQUIRE(LockModules);
             auto info = ModInfoFromAddr(page.address);
             if(info)
             {
@@ -324,6 +328,7 @@ bool cbInstrFindAllMem(int argc, char* argv[])
             searchPages.push_back(page);
         }
     }
+    modulesLock.Unlock();
     SHARED_RELEASE();
 
     SearchTimer ticks;
@@ -346,17 +351,24 @@ bool cbInstrFindAllMem(int argc, char* argv[])
     GuiReferenceSetRowCount(0);
     GuiReferenceReloadData();
 
-    int refCount = 0;
+    // Apply the caller's range filter first, then set the row count once for the whole set.
+    std::vector<duint> filtered;
+    filtered.reserve(results.size());
     for(duint result : results)
     {
         if((result < addr) || ((find_size != -1) && (addr + find_size <= (result + searchpattern.size()))))
         {
             continue;
         }
+        filtered.push_back(result);
+    }
+    GuiReferenceSetRowCount((int)filtered.size());
 
+    int refCount = 0;
+    for(duint result : filtered)
+    {
         char msg[GUI_MAX_DISASSEMBLY_SIZE] = "";
         sprintf_s(msg, "%p", (void*)result);
-        GuiReferenceSetRowCount(refCount + 1);
         GuiReferenceSetCellContent(refCount, 0, msg);
         if(findData)
         {
@@ -386,6 +398,27 @@ bool cbInstrFindAllMem(int argc, char* argv[])
     return true;
 }
 
+// Grow the reference view in blocks of 512 rows instead of one SetRowCount call per result
+// (each call queues a GUI-thread invocation and an accessibility notification). RefFind
+// trims the row count back to the exact total before the final reload.
+static void ensureRefRowCapacity(REFINFO* refinfo)
+{
+    if(refinfo->refcount >= refinfo->rowCapacity)
+    {
+        int capacity = refinfo->refcount + 512;
+        GuiReferenceSetRowCount(capacity);
+        refinfo->rowCapacity = capacity;
+    }
+}
+
+struct FindAsmInfo
+{
+    const char* text; // formatted target instruction (from assembling the query)
+    ZydisMnemonic mnemonic; // target mnemonic id; compared before any text formatting
+    bool hasMnemonic;
+    bool mnemonicOnly; // bare-mnemonic query ("jmp"): match on mnemonic id alone, no text
+};
+
 static bool cbFindAsm(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* refinfo)
 {
     if(!disasm || !basicinfo) //initialize
@@ -397,21 +430,109 @@ static bool cbFindAsm(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO*
         GuiReferenceReloadData();
         return true;
     }
-    const char* instruction = (const char*)refinfo->userinfo;
-    bool found = !_stricmp(instruction, basicinfo->instruction);
+    FindAsmInfo* findInfo = (FindAsmInfo*)refinfo->userinfo;
+    bool found = false;
+    String formatted;
+    if(findInfo->mnemonicOnly)
+    {
+        // Bare-mnemonic query (e.g. "jmp"): every instruction with this mnemonic matches,
+        // regardless of operands. No text formatting needed for the check itself.
+        found = disasm->GetId() == findInfo->mnemonic;
+        if(found)
+            formatted = disasm->InstructionText(); // only for the display fallback below
+    }
+    else if(findInfo->hasMnemonic)
+    {
+        // Cheap pre-check: only instructions with the same mnemonic can match, and those are
+        // rare - the expensive text formatting runs only for them (previously every
+        // instruction in the scan range was formatted and case-fold compared).
+        if(disasm->GetId() == findInfo->mnemonic)
+        {
+            formatted = disasm->InstructionText();
+            found = !_stricmp(findInfo->text, formatted.c_str());
+        }
+    }
+    else
+    {
+        found = !_stricmp(findInfo->text, basicinfo->instruction);
+    }
     if(found)
     {
         char addrText[20] = "";
         sprintf_s(addrText, "%p", (void*)(duint)disasm->Address());
-        GuiReferenceSetRowCount(refinfo->refcount + 1);
+        ensureRefRowCapacity(refinfo);
         GuiReferenceSetCellContent(refinfo->refcount, 0, addrText);
         char disassembly[GUI_MAX_DISASSEMBLY_SIZE] = "";
         if(GuiGetDisassembly((duint)disasm->Address(), disassembly))
             GuiReferenceSetCellContent(refinfo->refcount, 1, disassembly);
         else
-            GuiReferenceSetCellContent(refinfo->refcount, 1, disasm->InstructionText().c_str());
+            GuiReferenceSetCellContent(refinfo->refcount, 1, findInfo->hasMnemonic ? formatted.c_str() : disasm->InstructionText().c_str());
     }
     return found;
+}
+
+// Parse a bare-mnemonic findasm query ("jmp", "call", "je", ...): a single token that names
+// a Zydis mnemonic. Such queries cannot be assembled (no operands), so findasm treats them
+// as "match this mnemonic" searches instead of failing. Returns false for anything else.
+static bool parseBareMnemonic(const String & text, ZydisMnemonic & outMnemonic)
+{
+    // Trim and require exactly one [A-Za-z0-9] token.
+    size_t begin = 0;
+    size_t end = text.size();
+    while(begin < end && isspace((unsigned char)text[begin]))
+        begin++;
+    while(end > begin && isspace((unsigned char)text[end - 1]))
+        end--;
+    if(begin == end || end - begin > 32)
+        return false;
+    String token = text.substr(begin, end - begin);
+    for(char ch : token)
+        if(!isalnum((unsigned char)ch))
+            return false;
+
+    for(unsigned id = 1; id <= ZYDIS_MNEMONIC_MAX_VALUE; id++)
+    {
+        const char* name = ZydisMnemonicGetString((ZydisMnemonic)id);
+        if(name && !_stricmp(name, token.c_str()))
+        {
+            outMnemonic = (ZydisMnemonic)id;
+            return true;
+        }
+    }
+
+    // Conditional-code aliases, mirroring the formatter hook in zydis_wrapper.cpp (which
+    // prints "je" for ZYDIS_MNEMONIC_JZ etc.), so queries match the displayed text.
+    static const struct
+    {
+        const char* alias;
+        ZydisMnemonic mnemonic;
+    } aliases[] = {
+        { "je", ZYDIS_MNEMONIC_JZ },
+        { "jne", ZYDIS_MNEMONIC_JNZ },
+        { "ja", ZYDIS_MNEMONIC_JNBE },
+        { "jae", ZYDIS_MNEMONIC_JNB },
+        { "jg", ZYDIS_MNEMONIC_JNLE },
+        { "jge", ZYDIS_MNEMONIC_JNL },
+        { "cmova", ZYDIS_MNEMONIC_CMOVNBE },
+        { "cmovae", ZYDIS_MNEMONIC_CMOVNB },
+        { "cmove", ZYDIS_MNEMONIC_CMOVZ },
+        { "cmovg", ZYDIS_MNEMONIC_CMOVNLE },
+        { "cmovge", ZYDIS_MNEMONIC_CMOVNL },
+        { "seta", ZYDIS_MNEMONIC_SETNBE },
+        { "setae", ZYDIS_MNEMONIC_SETNB },
+        { "sete", ZYDIS_MNEMONIC_SETZ },
+        { "setg", ZYDIS_MNEMONIC_SETNLE },
+        { "setge", ZYDIS_MNEMONIC_SETNL },
+    };
+    for(const auto & alias : aliases)
+    {
+        if(!_stricmp(alias.alias, token.c_str()))
+        {
+            outMnemonic = alias.mnemonic;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool cbInstrFindAsm(int argc, char* argv[])
@@ -436,19 +557,56 @@ bool cbInstrFindAsm(int argc, char* argv[])
     int asmsize = 0;
     char error[MAX_ERROR_SIZE] = "";
     auto asmFormat = stringformatinline(argv[1]);
-    if(!assemble(addr + size / 2, dest, &asmsize, asmFormat.c_str(), error))
+
+    FindAsmInfo findInfo;
+    findInfo.text = nullptr;
+    findInfo.mnemonic = ZYDIS_MNEMONIC_INVALID;
+    findInfo.hasMnemonic = false;
+    findInfo.mnemonicOnly = false;
+    String titleText;
+
+    if(assemble(addr + size / 2, dest, &asmsize, asmFormat.c_str(), error))
+    {
+        BASIC_INSTRUCTION_INFO basicinfo;
+        memset(&basicinfo, 0, sizeof(BASIC_INSTRUCTION_INFO));
+        disasmfast(dest, addr + size / 2, &basicinfo);
+
+        // Decode the assembled query once to get its mnemonic id for the fast pre-check in
+        // cbFindAsm. If that somehow fails, fall back to the historical formatted-text
+        // compare (disasmText=true keeps fillbasicinfo formatting every instruction).
+        Zydis targetZydis;
+        findInfo.text = &basicinfo.instruction[0];
+        findInfo.hasMnemonic = targetZydis.Decode(addr + size / 2, dest, asmsize) && targetZydis.Success();
+        findInfo.mnemonic = targetZydis.GetId();
+        titleText = basicinfo.instruction;
+
+        SearchTimer ticks;
+        char title[256] = "";
+        sprintf_s(title, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Command: \"%s\"")), titleText.c_str());
+        int found = RefFind(addr, size, cbFindAsm, &findInfo, false, title, (REFFINDTYPE)refFindType, !findInfo.hasMnemonic);
+        ticks.StopTimer();
+        dprintf(QT_TRANSLATE_NOOP("DBG", "%u result(s) in %ums\n"), DWORD(found), ticks.GetTicks());
+        varset("$result", found, false);
+        return true;
+    }
+
+    // The query does not assemble. A bare mnemonic ("jmp", "call", "je", ...) is still a
+    // useful search: match every instruction with that mnemonic, whatever its operands.
+    ZydisMnemonic bareMnemonic;
+    if(!parseBareMnemonic(asmFormat, bareMnemonic))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to assemble \"%s\" (%s)!\n"), asmFormat.c_str(), error);
         return false;
     }
-    BASIC_INSTRUCTION_INFO basicinfo;
-    memset(&basicinfo, 0, sizeof(BASIC_INSTRUCTION_INFO));
-    disasmfast(dest, addr + size / 2, &basicinfo);
+    findInfo.mnemonic = bareMnemonic;
+    findInfo.hasMnemonic = true;
+    findInfo.mnemonicOnly = true;
+    titleText = asmFormat;
 
     SearchTimer ticks;
     char title[256] = "";
-    sprintf_s(title, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Command: \"%s\"")), basicinfo.instruction);
-    int found = RefFind(addr, size, cbFindAsm, (void*)&basicinfo.instruction[0], false, title, (REFFINDTYPE)refFindType, true);
+    sprintf_s(title, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Command: \"%s\"")), titleText.c_str());
+    int found = RefFind(addr, size, cbFindAsm, &findInfo, false, title, (REFFINDTYPE)refFindType, false);
     ticks.StopTimer();
     dprintf(QT_TRANSLATE_NOOP("DBG", "%u result(s) in %ums\n"), DWORD(found), ticks.GetTicks());
     varset("$result", found, false);
@@ -532,7 +690,7 @@ static bool cbRefFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO*
     {
         char addrText[20] = "";
         sprintf_s(addrText, "%p", (void*)(duint)disasm->Address());
-        GuiReferenceSetRowCount(refinfo->refcount + 1);
+        ensureRefRowCapacity(refinfo);
         GuiReferenceSetCellContent(refinfo->refcount, 0, addrText);
         char disassembly[GUI_MAX_DISASSEMBLY_SIZE] = "";
         if(GuiGetDisassembly((duint)disasm->Address(), disassembly))
@@ -578,6 +736,60 @@ bool cbInstrRefFindRange(int argc, char* argv[])
     return true;
 }
 
+// Cheap pre-filter for cbRefStr candidates. DbgGetStringAt (disasmgetstringatwrapper) costs
+// several process reads per call (pointer chase + possible-string probe + full string read,
+// times two) - most operand values in a sweep are not strings at all. One 16-byte read
+// rejects the vast majority; anything remotely plausible (or any doubt, e.g. a short read at
+// a page end) falls through to the wrapper, which remains the sole authority on "is this a
+// string". The predicate is a strict superset of the wrapper's accept cases:
+//   direct ASCII/DBCS: >= 2 chars, none a C0 control (tab/newline/etc. allowed) or DEL
+//   direct UTF-16:     >= 2 wide chars passing the wrapper's wide-char filters
+//   indirect:          a pointer-sized value at addr points into readable memory
+static bool RefStrCandidate(duint addr)
+{
+    if(!MemIsValidReadPtrUnsafe(addr, true))
+        return false;
+    unsigned char buf[16];
+    if(!MemReadUnsafe(addr, buf, sizeof(buf)))
+        return true; // partial read (e.g. page end): let the wrapper decide
+
+    auto plausibleByte = [](unsigned char c)
+    {
+        if(c == 0 || c == 0x7F)
+            return false;
+        if(c < 0x20 && c != '\t' && c != '\n' && c != '\v' && c != '\f' && c != '\r')
+            return false;
+        return true;
+    };
+    if(plausibleByte(buf[0]) && plausibleByte(buf[1]))
+        return true; // ASCII/DBCS direct string (wrapper re-validates fully)
+
+    unsigned wc0 = buf[0] | (buf[1] << 8);
+    unsigned wc1 = buf[2] | (buf[3] << 8);
+    bool wc0Plausible = wc0 != 0
+                         && (wc0 >= 0x80 || isprint((int)wc0) || isspace((int)wc0))
+                         && !(wc0 >= 0x80 && wc0 < 0xA0)
+                         && wc0 != 0xFF
+                         && wc0 < 0xD800;
+    if(wc0Plausible && wc1 != 0)
+        return true; // UTF-16 direct string
+
+    duint ptrval = 0;
+    memcpy(&ptrval, buf, sizeof(ptrval));
+    if(ptrval && MemIsValidReadPtrUnsafe(ptrval, true))
+        return true; // indirect string pointer: wrapper validates the target
+    return false;
+}
+
+// Per-search memoization for cbRefStr: the same string address is typically referenced by
+// many instructions, and DbgGetStringAt costs several process-memory reads per call.
+struct RefStrCache
+{
+    std::unordered_map<duint, String> found;
+    std::unordered_set<duint> missed;
+    static const size_t MaxEntries = 1 << 22;
+};
+
 static bool cbRefStr(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* refinfo)
 {
     if(!disasm || !basicinfo) //initialize
@@ -604,7 +816,7 @@ static bool cbRefStr(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* 
         sprintf_s(addrText, "%p", (void*)(duint)disasm->Address());
         char strAddrText[20] = "";
         sprintf_s(strAddrText, "%p", (void*)strAddr);
-        GuiReferenceSetRowCount(refinfo->refcount + 1);
+        ensureRefRowCapacity(refinfo);
         GuiReferenceSetCellContent(refinfo->refcount, 0, addrText);
         char disassembly[GUI_MAX_DISASSEMBLY_SIZE] = "";
         if(GuiGetDisassembly((duint)disasm->Address(), disassembly))
@@ -615,18 +827,58 @@ static bool cbRefStr(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* 
         GuiReferenceSetCellContent(refinfo->refcount, 3, string);
         refinfo->refcount++;
     };
+    auto getString = [refinfo](duint strAddr, char* out) -> bool
+    {
+        if(!strAddr)
+            return false;
+        RefStrCache* cache = (RefStrCache*)refinfo->userinfo;
+        if(cache)
+        {
+            auto foundIt = cache->found.find(strAddr);
+            if(foundIt != cache->found.end())
+            {
+                strcpy_s(out, MAX_STRING_SIZE, foundIt->second.c_str());
+                return true;
+            }
+            if(cache->missed.find(strAddr) != cache->missed.end())
+                return false;
+        }
+        if(!RefStrCandidate(strAddr))
+        {
+            if(cache && cache->found.size() + cache->missed.size() < RefStrCache::MaxEntries)
+                cache->missed.insert(strAddr);
+            return false;
+        }
+        bool ok = DbgGetStringAt(strAddr, out);
+        if(cache && cache->found.size() + cache->missed.size() < RefStrCache::MaxEntries)
+        {
+            if(ok)
+                cache->found.emplace(strAddr, String(out));
+            else
+                cache->missed.insert(strAddr);
+        }
+        return ok;
+    };
+
     if((basicinfo->type & TYPE_VALUE) == TYPE_VALUE)
     {
-        if(DbgGetStringAt(basicinfo->value.value, string))
+        if(getString(basicinfo->value.value, string))
             addRef(basicinfo->value.value);
     }
     if((basicinfo->type & TYPE_MEMORY) == TYPE_MEMORY)
     {
-        if(DbgGetStringAt(basicinfo->memory.value, string))
+        if(getString(basicinfo->memory.value, string))
             addRef(basicinfo->memory.value);
     }
     return false;
 }
+
+// Per-search memoization for cbRefFuncPtr (same address referenced repeatedly).
+struct RefFuncPtrCache
+{
+    std::unordered_map<duint, bool> isCodePage;
+    static const size_t MaxEntries = 1 << 22;
+};
 
 static bool cbRefFuncPtr(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* refinfo)
 {
@@ -649,7 +901,7 @@ static bool cbRefFuncPtr(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFIN
     {
         char addrText[20] = "";
         sprintf_s(addrText, "%p", (void*)(duint)disasm->Address());
-        GuiReferenceSetRowCount(refinfo->refcount + 1);
+        ensureRefRowCapacity(refinfo);
         GuiReferenceSetCellContent(refinfo->refcount, 0, addrText);
         char disassembly[GUI_MAX_DISASSEMBLY_SIZE] = "";
         if(GuiGetDisassembly((duint)disasm->Address(), disassembly))
@@ -664,14 +916,29 @@ static bool cbRefFuncPtr(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFIN
         GuiReferenceSetCellContent(refinfo->refcount, 3, label);
         refinfo->refcount++;
     };
+    auto isCodePage = [refinfo](duint addr) -> bool
+    {
+        RefFuncPtrCache* cache = (RefFuncPtrCache*)refinfo->userinfo;
+        if(cache)
+        {
+            auto it = cache->isCodePage.find(addr);
+            if(it != cache->isCodePage.end())
+                return it->second;
+        }
+        bool ok = MemIsCodePage(addr, false);
+        if(cache && cache->isCodePage.size() < RefFuncPtrCache::MaxEntries)
+            cache->isCodePage.emplace(addr, ok);
+        return ok;
+    };
+
     if((basicinfo->type & TYPE_VALUE) == TYPE_VALUE)
     {
-        if(MemIsCodePage(basicinfo->value.value, false))
+        if(isCodePage(basicinfo->value.value))
             addRef(basicinfo->value.value);
     }
     if((basicinfo->type & TYPE_MEMORY) == TYPE_MEMORY)
     {
-        if(MemIsCodePage(basicinfo->memory.value, false))
+        if(isCodePage(basicinfo->memory.value))
             addRef(basicinfo->memory.value);
     }
     return false;
@@ -697,7 +964,8 @@ bool cbInstrRefStr(int argc, char* argv[])
             refFindType = CURRENT_REGION;
 
     TranslatedString = GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Strings"));
-    int found = RefFind(addr, size, cbRefStr, 0, false, TranslatedString.c_str(), (REFFINDTYPE)refFindType, false);
+    RefStrCache cache;
+    int found = RefFind(addr, size, cbRefStr, &cache, false, TranslatedString.c_str(), (REFFINDTYPE)refFindType, false);
     ticks.StopTimer();
     dprintf(QT_TRANSLATE_NOOP("DBG", "%u string(s) in %ums\n"), DWORD(found), ticks.GetTicks());
     varset("$result", found, false);
@@ -724,12 +992,34 @@ bool cbInstrRefFuncionPointer(int argc, char* argv[])
             refFindType = CURRENT_REGION;
 
     TranslatedString = GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Function pointers"));
-    int found = RefFind(addr, size, cbRefFuncPtr, 0, false, TranslatedString.c_str(), (REFFINDTYPE)refFindType, false);
+    RefFuncPtrCache cache;
+    int found = RefFind(addr, size, cbRefFuncPtr, &cache, false, TranslatedString.c_str(), (REFFINDTYPE)refFindType, false);
     ticks.StopTimer();
     dprintf(QT_TRANSLATE_NOOP("DBG", "%u function pointer(s) in %ums\n"), DWORD(found), ticks.GetTicks());
     varset("$result", found, false);
     return true;
 }
+
+// Last-module range cache for cbModCallFind: the sweep visits addresses in increasing
+// order, so the containing module only changes at boundaries. Avoids two locked module-map
+// lookups (ModBaseFromAddr + ModSizeFromAddr) per instruction.
+struct ModCallCache
+{
+    duint low = 0;
+    duint high = 0; // [low, high)
+    duint base = 0;
+    duint size = 0;
+    // jmp-thunk resolution memo: thunk address -> {caller module base, resolved API address
+    // (0 = internal/none)}. The caller base matters because "outside the module" is judged
+    // against it. Import thunks are hit by every call site of the same API.
+    std::unordered_map<duint, std::pair<duint, duint>> thunkTargets;
+    // Symbolic-name memo: API address -> SymGetSymbolicName result (thousands of call sites
+    // typically target a much smaller set of distinct APIs).
+    std::unordered_map<duint, String> symbolicNames;
+    // Last module-name lookup (rows are emitted in sweep order, mostly same-module runs).
+    duint nameBase = 0;
+    char nameBuf[MAX_MODULE_SIZE] = "";
+};
 
 static bool cbModCallFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* refinfo)
 {
@@ -747,11 +1037,29 @@ static bool cbModCallFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFI
     duint foundaddr = 0;
     char label[MAX_LABEL_SIZE] = "";
     char module[MAX_MODULE_SIZE] = "";
-    duint base = ModBaseFromAddr((duint)disasm->Address()), size = 0;
-    if(!base)
-        base = MemFindBaseAddr((duint)disasm->Address(), &size);
+    const duint instrAddr = (duint)disasm->Address();
+    ModCallCache* cache = (ModCallCache*)refinfo->userinfo;
+    duint base = 0, size = 0;
+    if(cache && cache->base && instrAddr >= cache->low && instrAddr < cache->high)
+    {
+        base = cache->base;
+        size = cache->size;
+    }
     else
-        size = ModSizeFromAddr(base);
+    {
+        base = ModBaseFromAddr(instrAddr);
+        if(!base)
+            base = MemFindBaseAddr(instrAddr, &size);
+        else
+            size = ModSizeFromAddr(base);
+        if(cache && base && size)
+        {
+            cache->low = base;
+            cache->high = base + size;
+            cache->base = base;
+            cache->size = size;
+        }
+    }
     if(!base || !size)
         return false; //__debugbreak
     if(basicinfo->call || disasm->GetId() == ZYDIS_MNEMONIC_JMP) //we are looking for calls and tail calls
@@ -762,16 +1070,31 @@ static bool cbModCallFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFI
                 foundaddr = basicinfo->addr;
             else //call [jmp.api]
             {
-                BASIC_INSTRUCTION_INFO info;
-                memset(&info, 0, sizeof(BASIC_INSTRUCTION_INFO));
-                if(disasmfast(basicinfo->addr, &info, true) && info.branch && !info.call && info.memory.value) //jmp [addr]
+                bool resolved = false;
+                if(cache)
                 {
-                    duint memaddr;
-                    if(MemRead(info.memory.value, &memaddr, sizeof(memaddr), nullptr, true))
+                    auto it = cache->thunkTargets.find(basicinfo->addr);
+                    if(it != cache->thunkTargets.end() && it->second.first == base)
                     {
-                        if((memaddr < base || memaddr >= base + size) && MemIsValidReadPtr(memaddr, true))
-                            foundaddr = memaddr;
+                        foundaddr = it->second.second;
+                        resolved = true;
                     }
+                }
+                if(!resolved)
+                {
+                    BASIC_INSTRUCTION_INFO info;
+                    memset(&info, 0, sizeof(BASIC_INSTRUCTION_INFO));
+                    if(disasmfast(basicinfo->addr, &info, true) && info.branch && !info.call && info.memory.value) //jmp [addr]
+                    {
+                        duint memaddr;
+                        if(MemRead(info.memory.value, &memaddr, sizeof(memaddr), nullptr, true))
+                        {
+                            if((memaddr < base || memaddr >= base + size) && MemIsValidReadPtr(memaddr, true))
+                                foundaddr = memaddr;
+                        }
+                    }
+                    if(cache && cache->thunkTargets.size() < (1 << 22))
+                        cache->thunkTargets.emplace(basicinfo->addr, std::make_pair(base, foundaddr));
                 }
             }
         }
@@ -797,11 +1120,25 @@ static bool cbModCallFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFI
     if(foundaddr)
     {
         char addrText[20] = "";
-        char modName[MAX_MODULE_SIZE] = "";
-        ModNameFromAddr(base, modName, true);
+        char modNameLocal[MAX_MODULE_SIZE] = "";
+        const char* modName = modNameLocal;
+        if(cache && cache->nameBase == base)
+        {
+            modName = cache->nameBuf;
+        }
+        else
+        {
+            ModNameFromAddr(base, modNameLocal, true);
+            if(cache)
+            {
+                cache->nameBase = base;
+                strcpy_s(cache->nameBuf, modNameLocal);
+                modName = cache->nameBuf;
+            }
+        }
 
         sprintf_s(addrText, "%p", (void*)(duint)disasm->Address());
-        GuiReferenceSetRowCount(refinfo->refcount + 1);
+        ensureRefRowCapacity(refinfo);
         GuiReferenceSetCellContent(refinfo->refcount, 0, addrText);
         GuiReferenceSetCellContent(refinfo->refcount, 1, modName);
         char disassembly[GUI_MAX_DISASSEMBLY_SIZE] = "";
@@ -813,7 +1150,24 @@ static bool cbModCallFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFI
         {
             GuiReferenceSetCellContent(refinfo->refcount, 2, disasm->InstructionText().c_str());
         }
-        GuiReferenceSetCellContent(refinfo->refcount, 3, SymGetSymbolicName(foundaddr).c_str());
+        String symbolicName;
+        bool haveSymbolic = false;
+        if(cache)
+        {
+            auto it = cache->symbolicNames.find(foundaddr);
+            if(it != cache->symbolicNames.end())
+            {
+                symbolicName = it->second;
+                haveSymbolic = true;
+            }
+        }
+        if(!haveSymbolic)
+        {
+            symbolicName = SymGetSymbolicName(foundaddr);
+            if(cache && cache->symbolicNames.size() < (1 << 22))
+                cache->symbolicNames.emplace(foundaddr, symbolicName);
+        }
+        GuiReferenceSetCellContent(refinfo->refcount, 3, symbolicName.c_str());
     }
     return foundaddr != 0;
 }
@@ -835,7 +1189,8 @@ bool cbInstrModCallFind(int argc, char* argv[])
 
     SearchTimer ticks;
     String Calls = GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Calls"));
-    int found = RefFind(addr, size, cbModCallFind, 0, false, Calls.c_str(), (REFFINDTYPE)refFindType, false);
+    ModCallCache cache;
+    int found = RefFind(addr, size, cbModCallFind, &cache, false, Calls.c_str(), (REFFINDTYPE)refFindType, false);
     ticks.StopTimer();
     dprintf(QT_TRANSLATE_NOOP("DBG", "%u call(s) in %ums\n"), DWORD(found), ticks.GetTicks());
     varset("$result", found, false);
@@ -924,6 +1279,9 @@ struct GUIDRefInfo
     std::unordered_map<GUID, size_t, GUIDHashObject, GUIDEqualObject>* allRegisteredGUIDs;
     std::vector<GUIDInfo>* allQueriedGUIDs;
     HKEY CLSID;
+    // Addresses already probed and found not to hold a registered GUID (positive hits are
+    // rare and cheap via the map lookup; misses cost a 76-byte process read each).
+    std::unordered_set<duint> checkedMisses;
 };
 
 static bool cbGUIDFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO* refinfo)
@@ -951,6 +1309,8 @@ static bool cbGUIDFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO
         value = basicinfo->memory.value;
     if((basicinfo->type & TYPE_ADDR) == TYPE_ADDR)
         value = basicinfo->addr;
+    if(value && refInfo->checkedMisses.find(value) != refInfo->checkedMisses.end())
+        return false;
     GUID guid;
     unsigned char membuffer[38 * 2];
     bool found = false;
@@ -997,7 +1357,7 @@ static bool cbGUIDFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO
         {
             char addrText[20] = "";
             sprintf_s(addrText, "%p", (void*)(duint)disasm->Address());
-            GuiReferenceSetRowCount(refinfo->refcount + 1);
+            ensureRefRowCapacity(refinfo);
             GuiReferenceSetCellContent(refinfo->refcount, 0, addrText);
             char disassembly[GUI_MAX_DISASSEMBLY_SIZE] = "";
             if(GuiGetDisassembly((duint)disasm->Address(), disassembly))
@@ -1020,6 +1380,8 @@ static bool cbGUIDFind(Zydis* disasm, BASIC_INSTRUCTION_INFO* basicinfo, REFINFO
             GuiReferenceSetCellContent(refinfo->refcount, 5, refInfo->allQueriedGUIDs->at(infoIndex).Description.c_str());
         }
     }
+    if(!found && value && refInfo->checkedMisses.size() < (1 << 22))
+        refInfo->checkedMisses.insert(value);
     return found;
 }
 
@@ -1052,26 +1414,37 @@ bool cbInstrGUIDFind(int argc, char* argv[])
         return false;
     }
 
-    wchar_t subkeyName[40];
-    subkeyName[39] = 0;
-    DWORD i = 0;
-    DWORD subkeyNameLen = 40;
-    LONG result;
-    while(result = RegEnumKeyExW(CLSID, i++, subkeyName, &subkeyNameLen, nullptr, nullptr, nullptr, nullptr), result == ERROR_SUCCESS || result == ERROR_MORE_DATA)
+    // Enumerating HKCR\CLSID (thousands of keys) dominated small-scope GUID searches and
+    // was repeated on every invocation. The registered-GUID set is cached for the process
+    // lifetime; GUIDInfo details are still read live per found GUID below.
+    static std::vector<GUID> cachedRegisteredGuids;
+    static bool cachedGuidsBuilt = false;
+    if(!cachedGuidsBuilt)
     {
-        if(subkeyNameLen == 38 && result != ERROR_MORE_DATA)
-        {
-            if(subkeyName[0] == '{' && subkeyName[37] == '}' && subkeyName[24] == '-' && subkeyName[9] == '-' && subkeyName[14] == '-' && subkeyName[19] == '-')
-            {
-                //very likely a GUID
-                GUID temp;
-                if(CLSIDFromString(subkeyName, &temp) == S_OK)
-                    allRegisteredGUIDs.emplace(temp, 0);
-            }
-        }
-        subkeyNameLen = 40;
+        wchar_t subkeyName[40];
         subkeyName[39] = 0;
+        DWORD i = 0;
+        DWORD subkeyNameLen = 40;
+        LONG result;
+        while(result = RegEnumKeyExW(CLSID, i++, subkeyName, &subkeyNameLen, nullptr, nullptr, nullptr, nullptr), result == ERROR_SUCCESS || result == ERROR_MORE_DATA)
+        {
+            if(subkeyNameLen == 38 && result != ERROR_MORE_DATA)
+            {
+                if(subkeyName[0] == '{' && subkeyName[37] == '}' && subkeyName[24] == '-' && subkeyName[9] == '-' && subkeyName[14] == '-' && subkeyName[19] == '-')
+                {
+                    //very likely a GUID
+                    GUID temp;
+                    if(CLSIDFromString(subkeyName, &temp) == S_OK)
+                        cachedRegisteredGuids.push_back(temp);
+                }
+            }
+            subkeyNameLen = 40;
+            subkeyName[39] = 0;
+        }
+        cachedGuidsBuilt = true;
     }
+    for(const auto & guid : cachedRegisteredGuids)
+        allRegisteredGUIDs.emplace(guid, 0);
     refInfo.allQueriedGUIDs = &allQueriedGUIDs;
     refInfo.allRegisteredGUIDs = &allRegisteredGUIDs;
     refInfo.CLSID = CLSID;

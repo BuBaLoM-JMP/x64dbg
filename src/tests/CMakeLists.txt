@@ -180,6 +180,7 @@ set(X64DBG_STANDARD_TESTS
     cmdline_init
     cmdline_setcommandline
     guard_page
+    findasm
     patternfind
     script_run_exit
     scriptcmd_call

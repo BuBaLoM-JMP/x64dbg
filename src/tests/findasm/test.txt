@@ -1,0 +1,23 @@
+settingset Events, EntryBreakpoint, 0
+init tests/findasm.exe
+varnew $base, 0
+mov $base, findasm:CodeData
+testassert $base, "code data symbol resolved"
+
+// Bare mnemonic (cannot be assembled): all three jmp encodings match.
+findasm "jmp", $base, 0x1D, 0
+testassert $result == 3, "bare mnemonic jmp matches all jmp encodings"
+
+// Bare mnemonic call.
+findasm "call", $base, 0x1D, 0
+testassert $result == 1, "bare mnemonic call matches"
+
+// Fully specified instruction still goes through the assembler path.
+findasm "nop", $base, 0x1D, 0
+testassert $result == 3, "nop matches three times"
+
+// Conditional alias resolves to the JZ mnemonic family; no je in the stream.
+findasm "je", $base, 0x1D, 0
+testassert $result == 0, "alias je parses and finds no conditional jumps"
+
+ret

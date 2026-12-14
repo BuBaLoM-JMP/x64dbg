@@ -65,6 +65,8 @@ clang-any.compile-options = ["-Wno-self-assign-field"]
 
 [target.dbg]
 type = "shared"
+# NOTE: the "src/dbg/*.cpp" glob below also picks up patternfind_avx2.cpp; it is compiled
+# with /arch:AVX2 per-file via cmake/VSFlags.cmake (runtime CPUID-gated SSE2 fallback).
 sources = [
     "src/dbg/*.cpp",
     "src/dbg/*.c",

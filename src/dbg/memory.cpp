@@ -13,6 +13,10 @@
 #include "taskthread.h"
 #include "value.h"
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+
 #define PAGE_SHIFT              (12)
 //#define PAGE_SIZE               (4096)
 #define PAGE_ALIGN(Va)          ((ULONG_PTR)((ULONG_PTR)(Va) & ~(PAGE_SIZE - 1)))
@@ -619,24 +623,40 @@ bool MemRead(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfBytesRe
     *NumberOfBytesRead = 0;
 
     duint offset = 0;
-    duint requestedSize = Size;
-    duint sizeLeftInFirstPage = PAGE_SIZE - (BaseAddress & (PAGE_SIZE - 1));
-    duint readSize = std::min(sizeLeftInFirstPage, requestedSize);
 
-    while(readSize)
+    // Bulk path for large reads: a single ReadProcessMemory copies the whole range (the
+    // kernel walks the pages itself) instead of one safe-read call per 4 KiB page. On a
+    // partial copy, continue with the per-page loop from the first unreadable byte; that
+    // loop (MemoryReadSafePage) preserves the evicted-page zero-fill behaviour and stops at
+    // the first truly unreadable page, exactly like the historical implementation.
+    if(Size >= 0x10000)
     {
+        SIZE_T bulkRead = 0;
+        if(ReadProcessMemory(fdProcessInfo->hProcess, (LPCVOID)(BaseAddress), Buffer, (SIZE_T)Size, &bulkRead) && bulkRead == Size)
+        {
+            *NumberOfBytesRead = Size;
+            SetLastError(ERROR_SUCCESS);
+            return true;
+        }
+        if(bulkRead > Size)
+            bulkRead = (SIZE_T)Size; // paranoia, cannot happen
+        offset = (duint)bulkRead;
+        *NumberOfBytesRead = offset;
+    }
+
+    duint requestedSize = Size - offset;
+    while(requestedSize)
+    {
+        duint cur = BaseAddress + offset;
+        duint readSize = std::min((duint)(PAGE_SIZE - (cur & (PAGE_SIZE - 1))), requestedSize);
         SIZE_T bytesRead = 0;
-        auto readSuccess = MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
+        auto readSuccess = MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)cur, (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
             break;
 
         offset += readSize;
         requestedSize -= readSize;
-        readSize = std::min((duint)PAGE_SIZE, requestedSize);
-
-        if(readSize && (BaseAddress + offset) % PAGE_SIZE)
-            __debugbreak(); //TODO: remove when proven stable, this checks if (BaseAddress + offset) is aligned to PAGE_SIZE after the first call
     }
 
     auto success = *NumberOfBytesRead == Size;
@@ -957,14 +977,16 @@ bool MemFindInPage(const SimplePage & page, duint startoffset, const std::vector
         return false;
 
     //TODO: memory read limit
-    Memory<unsigned char*> data(page.size);
-    if(!MemRead(page.address, data(), data.size()))
+    // Uninitialized buffer: a successful MemRead fills it completely, and a failed read
+    // returns before the scan - no need to pay the Memory<> zero-fill pass over every page.
+    std::unique_ptr<unsigned char[]> data(new unsigned char[page.size]);
+    if(!MemRead(page.address, data.get(), page.size))
         return false;
 
-    const duint findSize = data.size() - startoffset;
+    const duint findSize = page.size - startoffset;
     const duint remaining = maxresults - results.size();
     std::vector<size_t> offsets;
-    patternfindAll(data() + startoffset, findSize, pattern, offsets, remaining);
+    patternfindAll(data.get() + startoffset, findSize, pattern, offsets, remaining);
     for(size_t offset : offsets)
         results.push_back(page.address + startoffset + offset);
     return true;
@@ -972,18 +994,170 @@ bool MemFindInPage(const SimplePage & page, duint startoffset, const std::vector
 
 bool MemFindInMap(const std::vector<SimplePage> & pages, const std::vector<PatternByte> & pattern, std::vector<duint> & results, duint maxresults, bool progress)
 {
-    duint count = 0;
-    duint total = pages.size();
-    for(const auto page : pages)
+    const duint baseCount = (duint)results.size();
+    if(pages.empty() || baseCount >= maxresults)
+        return true;
+    const duint remainingCap = maxresults - baseCount;
+
+    // Merge physically contiguous pages into segments: one bulk read + one scan per segment
+    // instead of one per VirtualQuery region. As a side effect, matches that cross a former
+    // region boundary inside a contiguous committed range are now found (previously missed).
+    struct Segment
     {
-        if(!MemFindInPage(page, 0, pattern, results, maxresults))
+        duint address;
+        duint size;
+    };
+    std::vector<Segment> segments;
+    segments.reserve(pages.size());
+    duint totalBytes = 0;
+    for(const auto & page : pages)
+    {
+        if(!page.size)
             continue;
-        if(progress)
-            GuiReferenceSetProgress(int(floor((float(count) / float(total)) * 100.0f)));
-        if(results.size() >= maxresults)
-            break;
-        count++;
+        if(!segments.empty() && segments.back().address + segments.back().size == page.address)
+            segments.back().size += page.size;
+        else
+            segments.push_back({ page.address, page.size });
+        totalBytes += page.size;
     }
+    if(segments.empty())
+        return true;
+
+    auto reportProgress = [&progress, &totalBytes](duint doneBytes, int & lastPercent)
+    {
+        if(!progress || !totalBytes)
+            return;
+        int percent = int((doneBytes * 100) / totalBytes);
+        if(percent != lastPercent)
+        {
+            lastPercent = percent;
+            GuiReferenceSetProgress(percent);
+        }
+    };
+
+    // Worker count: parallel over segments when there are enough of them, otherwise a
+    // single segment is scanned with the internally-parallel patternfindAllParallel.
+    unsigned workerCount = patternfindSearchThreadCount((size_t)totalBytes);
+    if(workerCount > segments.size())
+        workerCount = (unsigned)segments.size();
+
+    if(workerCount <= 1)
+    {
+        std::vector<unsigned char> buffer;
+        std::vector<size_t> offsets;
+        int lastPercent = -1;
+        duint doneBytes = 0;
+        for(const auto & segment : segments)
+        {
+            if(buffer.size() < (size_t)segment.size)
+                buffer.resize((size_t)segment.size);
+            if(MemRead(segment.address, buffer.data(), (size_t)segment.size))
+            {
+                offsets.clear();
+                patternfindAllParallel(buffer.data(), (size_t)segment.size, pattern, offsets, (size_t)(maxresults - results.size()), 0);
+                for(size_t offset : offsets)
+                    results.push_back(segment.address + offset);
+            }
+            doneBytes += segment.size;
+            reportProgress(doneBytes, lastPercent);
+            if(results.size() >= maxresults)
+                break;
+        }
+    }
+    else
+    {
+        std::vector<std::vector<duint>> segmentResults(segments.size());
+        std::atomic<size_t> nextSegment(0);
+        std::atomic<duint> doneBytes(0);
+        std::atomic<bool> stopRequested(false);
+
+        // Watermark: segments complete in index order; once the completed prefix alone
+        // reaches the cap, in-order results are final and remaining segments can be skipped
+        // without changing the output (in-flight segments still finish, merge truncates).
+        std::mutex watermarkMutex;
+        std::vector<char> segmentDone(segments.size(), 0);
+        std::vector<size_t> segmentFound(segments.size(), 0);
+        size_t watermark = 0;
+        size_t watermarkFound = 0;
+
+        std::mutex progressMutex;
+        int lastPercent = -1; // guarded by progressMutex
+
+        auto worker = [&]()
+        {
+            std::vector<unsigned char> buffer;
+            std::vector<size_t> offsets;
+            while(!stopRequested.load(std::memory_order_relaxed))
+            {
+                size_t index = nextSegment.fetch_add(1, std::memory_order_relaxed);
+                if(index >= segments.size())
+                    break;
+                const auto & segment = segments[index];
+                size_t found = 0;
+                if(buffer.size() < (size_t)segment.size)
+                    buffer.resize((size_t)segment.size);
+                if(MemRead(segment.address, buffer.data(), (size_t)segment.size))
+                {
+                    offsets.clear();
+                    patternfindAll(buffer.data(), (size_t)segment.size, pattern, offsets, (size_t)remainingCap);
+                    auto & dst = segmentResults[index];
+                    dst.reserve(offsets.size());
+                    for(size_t offset : offsets)
+                        dst.push_back(segment.address + offset);
+                    found = offsets.size();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(watermarkMutex);
+                    segmentDone[index] = 1;
+                    segmentFound[index] = found;
+                    while(watermark < segments.size() && segmentDone[watermark])
+                    {
+                        watermarkFound += segmentFound[watermark];
+                        watermark++;
+                    }
+                    if(watermarkFound >= remainingCap)
+                        stopRequested.store(true, std::memory_order_relaxed);
+                }
+                if(progress)
+                {
+                    duint done = doneBytes.fetch_add(segment.size, std::memory_order_relaxed) + segment.size;
+                    std::lock_guard<std::mutex> lock(progressMutex);
+                    reportProgress(done, lastPercent);
+                }
+            }
+        };
+
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for(unsigned i = 1; i < workerCount; i++)
+        {
+            try
+            {
+                workers.emplace_back(worker);
+            }
+            catch(...)
+            {
+                break;
+            }
+        }
+        worker();
+        for(auto & thread : workers)
+        {
+            if(thread.joinable())
+                thread.join();
+        }
+
+        for(size_t i = 0; i < segments.size() && results.size() < maxresults; i++)
+        {
+            for(duint value : segmentResults[i])
+            {
+                if(results.size() >= maxresults)
+                    break;
+                results.push_back(value);
+            }
+        }
+    }
+
     if(progress)
     {
         GuiReferenceSetProgress(100);
@@ -1103,20 +1277,33 @@ bool MemReadDumb(duint BaseAddress, void* Buffer, duint Size)
     if(!MemIsCanonicalAddress(BaseAddress) || !Buffer || !Size)
         return false;
 
-    duint offset = 0;
-    duint requestedSize = Size;
-    duint sizeLeftInFirstPage = PAGE_SIZE - (BaseAddress & (PAGE_SIZE - 1));
-    duint readSize = std::min(sizeLeftInFirstPage, requestedSize);
-
+    // Bulk-read in 4 MiB chunks first (one ReadProcessMemory per chunk instead of one safe
+    // read per 4 KiB page). A chunk that does not fully read falls back to the historical
+    // per-page behaviour for exactly that chunk: unreadable pages keep the caller's prefill
+    // and evicted pages are zero-filled by MemoryReadSafePage.
     bool success = true;
-    while(readSize)
+    duint offset = 0;
+    while(offset < Size)
     {
+        duint chunk = std::min((duint)(4 * 1024 * 1024), Size - offset);
         SIZE_T bytesRead = 0;
-        if(!MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead))
-            success = false;
-        offset += readSize;
-        requestedSize -= readSize;
-        readSize = std::min((duint)PAGE_SIZE, requestedSize);
+        if(ReadProcessMemory(fdProcessInfo->hProcess, (LPCVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, (SIZE_T)chunk, &bytesRead)
+           && bytesRead == chunk)
+        {
+            offset += chunk;
+            continue;
+        }
+
+        duint chunkEnd = offset + chunk;
+        while(offset < chunkEnd)
+        {
+            duint cur = BaseAddress + offset;
+            duint readSize = std::min((duint)(PAGE_SIZE - (cur & (PAGE_SIZE - 1))), chunkEnd - offset);
+            SIZE_T pageRead = 0;
+            if(!MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)cur, (PBYTE)Buffer + offset, readSize, &pageRead))
+                success = false;
+            offset += readSize;
+        }
     }
     return success;
 }
