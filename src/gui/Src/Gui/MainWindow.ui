@@ -80,6 +80,7 @@
     <addaction name="actionBreakpoints"/>
     <addaction name="actionMemoryMap"/>
     <addaction name="actionMemoryRegions"/>
+    <addaction name="actionValueScan"/>
     <addaction name="actionCallStack"/>
     <addaction name="actionSEHChain"/>
     <addaction name="actionScript"/>
@@ -459,7 +460,19 @@
     <string>Show the memory regions selected with Alt+Left click in the dump.</string>
    </property>
   </action>
-  <action name="actionLog">
+  <action name="actionValueScan">
+    <property name="icon">
+     <iconset theme="search" resource="../../resource.qrc">
+      <normaloff>:/Default/icons/search.png</normaloff>:/Default/icons/search.png</iconset>
+    </property>
+    <property name="text">
+     <string>Value &amp;Scan</string>
+    </property>
+    <property name="statusTip">
+     <string>Scan committed process memory for values and refine the results between scans.</string>
+    </property>
+   </action>
+   <action name="actionLog">
    <property name="icon">
     <iconset theme="log" resource="../../resource.qrc">
      <normaloff>:/Default/icons/log.png</normaloff>:/Default/icons/log.png</iconset>

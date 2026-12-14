@@ -25,6 +25,7 @@
 #include "CPUWidget.h"
 #include "MemoryMapView.h"
 #include "MemoryRegionWidget.h"
+#include "ValueScanView.h"
 #include "CallStackView.h"
 #include "SEHChainView.h"
 #include "LogView.h"
@@ -192,6 +193,13 @@ MainWindow::MainWindow(QWidget* parent)
     mMemoryRegionWidget->hide();
     connect(mMemoryRegionWidget, SIGNAL(navigateToAddress(duint)), this, SLOT(navigateToAddress(duint)));
 
+    // Cheat-Engine-style value scan view
+    mValueScanView = new ValueScanView(this);
+    mValueScanView->setWindowTitle(tr("Value Scan"));
+    mValueScanView->setWindowIcon(DIcon("search"));
+    mValueScanView->hide();
+    connect(mValueScanView, SIGNAL(navigateToAddress(duint)), this, SLOT(navigateToAddress(duint)));
+
     // Callstack view
     mCallStackView = new CallStackView();
     mCallStackView->setWindowTitle(tr("Call Stack"));
@@ -260,6 +268,7 @@ MainWindow::MainWindow(QWidget* parent)
     mWidgetList.push_back(WidgetInfo(mBreakpointsView, "BreakpointsTab"));
     mWidgetList.push_back(WidgetInfo(mMemMapView, "MemoryMapTab"));
     mWidgetList.push_back(WidgetInfo(mMemoryRegionWidget, "MemoryRegionsTab"));
+    mWidgetList.push_back(WidgetInfo(mValueScanView, "ValueScanTab"));
     mWidgetList.push_back(WidgetInfo(mCallStackView, "CallStackTab"));
     mWidgetList.push_back(WidgetInfo(mSEHChainView, "SEHTab"));
     mWidgetList.push_back(WidgetInfo(mScriptView, "ScriptTab"));
@@ -300,6 +309,7 @@ MainWindow::MainWindow(QWidget* parent)
     makeCommandAction(ui->actionClose, "stop");
     connect(ui->actionMemoryMap, SIGNAL(triggered()), this, SLOT(displayMemMapWidget()));
     connect(ui->actionMemoryRegions, SIGNAL(triggered()), this, SLOT(displayMemoryRegionsWidget()));
+    connect(ui->actionValueScan, SIGNAL(triggered()), this, SLOT(displayValueScanWidget()));
     connect(ui->actionRun, SIGNAL(triggered()), this, SLOT(runSlot()));
     makeCommandAction(ui->actionRtr, "rtr");
     connect(ui->actionLog, SIGNAL(triggered()), this, SLOT(displayLogWidget()));
@@ -1150,6 +1160,7 @@ void MainWindow::refreshShortcuts()
     setGlobalShortcut(ui->actionLog, ConfigShortcut("ViewLog"));
     setGlobalShortcut(ui->actionBreakpoints, ConfigShortcut("ViewBreakpoints"));
     setGlobalShortcut(ui->actionMemoryMap, ConfigShortcut("ViewMemoryMap"));
+    setGlobalShortcut(ui->actionValueScan, ConfigShortcut("ViewValueScan"));
     setGlobalShortcut(ui->actionCallStack, ConfigShortcut("ViewCallStack"));
     setGlobalShortcut(ui->actionSEHChain, ConfigShortcut("ViewSEHChain"));
     setGlobalShortcut(ui->actionScript, ConfigShortcut("ViewScript"));
@@ -1357,6 +1368,11 @@ void MainWindow::displayMemMapWidget()
 void MainWindow::displayMemoryRegionsWidget()
 {
     showQWidgetTab(mMemoryRegionWidget);
+}
+
+void MainWindow::displayValueScanWidget()
+{
+    showQWidgetTab(mValueScanView);
 }
 
 void MainWindow::navigateToAddress(duint va)

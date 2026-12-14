@@ -13,6 +13,7 @@ class MHTabWidget;
 class CPUWidget;
 class MemoryMapView;
 class MemoryRegionWidget;
+class ValueScanView;
 class CallStackView;
 class SEHChainView;
 class LogView;
@@ -69,6 +70,7 @@ public slots:
     void setFocusToCommandBar();
     void displayMemMapWidget();
     void displayMemoryRegionsWidget();
+    void displayValueScanWidget();
     void navigateToAddress(duint va);
     void displayLogWidget();
     void displayScriptWidget();
@@ -167,6 +169,7 @@ private:
     CPUWidget* mCpuWidget;
     MemoryMapView* mMemMapView;
     MemoryRegionWidget* mMemoryRegionWidget;
+    ValueScanView* mValueScanView;
     CallStackView* mCallStackView;
     SEHChainView* mSEHChainView;
     LogView* mLogView;
