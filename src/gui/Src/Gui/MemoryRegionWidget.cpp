@@ -124,7 +124,8 @@ static bool generateTextChunks(duint start, duint size, const LineSink & sink)
     return true;
 }
 
-//Generates the disassembly listing of a region (address, bytes and instruction).
+//Generates the disassembly listing of a region: instructions only, without addresses and without
+//bytes on the left. It is meant to be copied/pasted elsewhere, where addresses differ anyway.
 static bool generateDisassemblyLines(duint start, duint size, const LineSink & sink)
 {
     if(!size)
@@ -140,17 +141,10 @@ static bool generateDisassemblyLines(duint start, duint size, const LineSink & s
         if(duint(instructionSize) > remaining)
             instructionSize = int(remaining);
 
-        QByteArray bytes;
-        if(!readRegionBytes(addr, duint(instructionSize), bytes))
-            return false;
-        QString hex;
-        for(int i = 0; i < bytes.size(); i++)
-            hex += QString("%1 ").arg(static_cast<unsigned char>(bytes.at(i)), 2, 16, QChar('0')).toUpper();
-
         QString text = info.instruction;
         if(text.isEmpty())
             text = "???";
-        sink(QString("%1: %2 %3").arg(ToPtrString(addr), hex.leftJustified(24, ' '), text));
+        sink(text);
         addr += duint(instructionSize);
     }
     return true;

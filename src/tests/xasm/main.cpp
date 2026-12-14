@@ -199,7 +199,21 @@ namespace
         { "call 0x33:0x401000", "9A 00 10 40 00 33 00", false, 0x401000, false, "x86 far call" },
         { "mov ax, [bx+si]", "66 67 8B 00", false, 0x401000, false, "16-bit addressing" },
 
+        { "imul rax rbx 5", "48 6B C3 05", true, 0x140001000, false, "missing commas, three operands" },
+        { "mov rax, qword ptr [(rax*2)*4]", "48 8B 04 C5 00 00 00 00", true, 0x140001000, false, "address scales compose" },
+        { "ret far -1", "CA FF FF", false, 0x401000, false, "far return sign-extended imm16" },
+        { "mov eax, 1<<64", "B8 00 00 00 00", false, 0x401000, false, "wide shift is zero, not masked" },
+        { "mov rax, 0x1_0000", "48 C7 C0 00 00 01 00", true, 0x140001000, false, "underscore digit separator" },
+
         // Errors that must be reported, not silently encoded.
+        { "mov rax, qword ptr [rax-rbx]", "", true, 0x140001000, true, "subtracting a register in an address" },
+        { "mov rax, qword ptr [(rax+rbx*2)*4]", "", true, 0x140001000, true, "multiplying a compound address" },
+        { "mov rax, 0x1FFFFFFFFFFFFFFFF", "", true, 0x140001000, true, "hex literal overflow" },
+        { "mov eax, 99999999999999999999999", "", true, 0x140001000, true, "decimal literal overflow" },
+        { "ret far 0x12345", "", false, 0x401000, true, "far return immediate truncation" },
+        { "jmp 0x33:0x141000000", "", false, 0x401000, true, "far pointer offset truncation" },
+        { "jmp 0x33:0x401000 junk", "", false, 0x401000, true, "trailing text after far pointer" },
+        { "mov eax, dword ptr [eax+r8d]", "", false, 0x401000, true, "r8d index in 32-bit mode" },
         { "mvo eax, ebx", "", true, 0x140001000, true, "unknown mnemonic" },
         { "mov al, 0x1234", "", true, 0x140001000, true, "immediate does not fit" },
         { "jmp short 0x140009000", "", true, 0x140001000, true, "short branch out of range" },
@@ -352,6 +366,49 @@ namespace
         }
     }
 
+    // Adversarial nesting must be an error, not a stack overflow in the
+    // debuggee-facing assembler (the input comes from the command bar).
+    void RunRobustness()
+    {
+        printf("== robustness ==\n");
+        auto assemble = [](const std::string& text, bool x64)
+        {
+            xasm::Options options;
+            options.mode = x64 ? xasm::Mode::X64 : xasm::Mode::X86;
+            options.address = x64 ? 0x140001000 : 0x401000;
+            xasm::EncodeResult result;
+            char error[512] = {};
+            return xasm::Assemble(options, text.c_str(), &result, error, sizeof(error));
+        };
+        auto repeated = [](const char* s, int n)
+        {
+            std::string out;
+            for(int i = 0; i < n; i++)
+                out += s;
+            return out;
+        };
+        const std::string deepParen = "mov eax, " + repeated("(", 5000) + "1" + repeated(")", 5000);
+        const std::string deepUnary = "mov eax, " + repeated("-", 5000) + "1";
+        const std::string deepLinear = "mov eax, dword ptr [" + repeated("(", 5000) + "rax" + repeated(")", 5000) + "]";
+        const std::string shallowParen = "mov eax, " + repeated("(", 50) + "1" + repeated(")", 50);
+        const struct { const std::string* text; bool x64; bool expect; const char* note; } cases[] =
+        {
+            { &deepParen, true, false, "deep parentheses rejected" },
+            { &deepUnary, true, false, "deep unary chain rejected" },
+            { &deepLinear, true, false, "deep address parentheses rejected" },
+            { &shallowParen, true, true, "reasonable nesting still works" },
+        };
+        for(const auto& test : cases)
+        {
+            g_checks++;
+            if(assemble(*test.text, test.x64) != test.expect)
+            {
+                g_failures++;
+                printf("FAIL [robustness] %s\n", test.note);
+            }
+        }
+    }
+
     std::string NormalizeNumbers(const std::string& s)
     {
         std::string out;
@@ -486,6 +543,7 @@ int main(int argc, char** argv)
 
     RunMnemonicTable();
     RunDirected();
+    RunRobustness();
     RunCorpus(corpus, true);
     RunCorpus(corpusX86, false);
 

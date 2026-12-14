@@ -60,11 +60,15 @@ namespace xasm
 
         ZydisDecoder & GetDecoder(Mode mode, bool knc = false)
         {
-            static ZydisDecoder decoder64;
-            static ZydisDecoder decoder32;
-            static ZydisDecoder decoder64Knc;
-            static ZydisDecoder decoder32Knc;
-            static const bool initialized = []
+            // thread_local: the assemble dialog validates on a worker thread
+            // while the GUI thread can assemble at the same time, and plugins
+            // may call from any thread. A fresh decoder per thread removes
+            // any doubt about concurrent DecodeFull calls on shared state.
+            thread_local ZydisDecoder decoder64;
+            thread_local ZydisDecoder decoder32;
+            thread_local ZydisDecoder decoder64Knc;
+            thread_local ZydisDecoder decoder32Knc;
+            thread_local const bool initialized = []
             {
                 ZydisDecoderInit(&decoder64, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
                 ZydisDecoderInit(&decoder32, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
@@ -879,6 +883,14 @@ namespace xasm
                     error = "ret far accepts only an optional 16-bit immediate";
                     return false;
                 }
+                // Reject values that do not fit instead of truncating:
+                // 'ret far 0x12345' must not silently become 'ret far 0x2345'.
+                const uint64_t high = instruction.operands[0].imm & ~0xFFFFull;
+                if(high != 0 && high != ~0xFFFFull)
+                {
+                    error = "ret far immediate does not fit in 16 bits";
+                    return false;
+                }
                 immediate = instruction.operands[0].imm & 0xFFFF;
                 bytes[length++] = 0xCA;
                 bytes[length++] = (uint8_t)(immediate & 0xFF);
@@ -1149,10 +1161,14 @@ namespace xasm
             }
             else
             {
+                // Preference order matters: within a mode group the search
+                // now stops at the first verified width. In 32-bit mode the
+                // rel16 form (66 0F 8x disp16) is one byte shorter than
+                // rel32, so it must be tried before rel32.
                 branchWidths.push_back(ZYDIS_BRANCH_WIDTH_8);
-                branchWidths.push_back(ZYDIS_BRANCH_WIDTH_32);
                 if(options.mode == Mode::X86)
                     branchWidths.push_back(ZYDIS_BRANCH_WIDTH_16);
+                branchWidths.push_back(ZYDIS_BRANCH_WIDTH_32);
             }
         }
         else
@@ -1191,6 +1207,16 @@ namespace xasm
 
         std::string lastReason;
         bool anyEncodeSucceeded = false;
+        // Bound the total search effort. The failure path walks the full
+        // cartesian product of memory-size candidates, addressing modes,
+        // immediate wraps and decoration variants (22^3 size combinations
+        // for three unsized memory operands alone, several ms per call);
+        // the assemble dialog runs this on a validation thread per
+        // keystroke, so the worst case must stay in the low milliseconds.
+        // Every corpus/directed case needs orders of magnitude fewer
+        // attempts than this budget.
+        const int kMaxEncodeAttempts = 8192;
+        int encodeAttempts = 0;
 
         bool hasImmediate = false;
         for(const auto & operand : instruction.operands)
@@ -1245,59 +1271,86 @@ namespace xasm
                 bool modesDone = false;
                 while(!modesDone)
                 {
+                    // Within one (size, mode) group the variant loops are in
+                    // preference order (no-mask first, shortest branch
+                    // first, the non-is4 form first); variants in a group
+                    // have the same encoded length, so once one verifies
+                    // the rest of the group cannot win and is skipped.
+                    // Other addressing modes are still tried afterwards and
+                    // the shortest result across modes is kept, as before.
+                    bool groupFound = false;
                     for(const auto & prefix : prefixVariants)
                     {
+                        if(groupFound)
+                            break;
                         for(const auto & mask : maskVariants)
                         {
+                            if(groupFound)
+                                break;
                             for(auto width : branchWidths)
                             {
+                                if(groupFound)
+                                    break;
                                 for(bool mvexFeatures : featureVariants)
                                 {
-                                for(int is4 : is4Variants)
-                                {
-                                Plan plan;
-                                plan.prefixes = prefix;
-                                plan.insertMask = mask.insert;
-                                plan.mask = mask.mask;
-                                plan.zeroing = mask.zeroing;
-                                plan.branchWidth = width;
-                                plan.relativeBranch = relativeBranch && width != ZYDIS_BRANCH_WIDTH_NONE;
-                                plan.addressSizeHint = instruction.addressSizeHint;
-                                plan.immWrap = immWrap;
-                                plan.is4ParsedIndex = is4;
-                                plan.mvexFeatures = mvexFeatures;
-                                for(size_t m = 0; m < memoryOperands.size(); m++)
-                                {
-                                    plan.memSizes.push_back(sizeChoices[m][sizeIndex[m]]);
-                                    plan.memModes.push_back(modeChoices[m][modeIndex[m]]);
-                                }
+                                    if(groupFound)
+                                        break;
+                                    for(int is4 : is4Variants)
+                                    {
+                                        if(groupFound || encodeAttempts >= kMaxEncodeAttempts)
+                                            break;
+                                        encodeAttempts++;
+                                        Plan plan;
+                                        plan.prefixes = prefix;
+                                        plan.insertMask = mask.insert;
+                                        plan.mask = mask.mask;
+                                        plan.zeroing = mask.zeroing;
+                                        plan.branchWidth = width;
+                                        plan.relativeBranch = relativeBranch && width != ZYDIS_BRANCH_WIDTH_NONE;
+                                        plan.addressSizeHint = instruction.addressSizeHint;
+                                        plan.immWrap = immWrap;
+                                        plan.is4ParsedIndex = is4;
+                                        plan.mvexFeatures = mvexFeatures;
+                                        for(size_t m = 0; m < memoryOperands.size(); m++)
+                                        {
+                                            plan.memSizes.push_back(sizeChoices[m][sizeIndex[m]]);
+                                            plan.memModes.push_back(modeChoices[m][modeIndex[m]]);
+                                        }
 
-                                EncodeResult candidate;
-                                std::string reason;
-                                if(EncodePlan(options, instruction, plan, candidate, reason))
-                                {
-                                    anyEncodeSucceeded = true;
-                                    if(result.length == 0 || candidate.length < result.length)
-                                        result = candidate;
+                                        EncodeResult candidate;
+                                        std::string reason;
+                                        if(EncodePlan(options, instruction, plan, candidate, reason))
+                                        {
+                                            groupFound = true;
+                                            anyEncodeSucceeded = true;
+                                            if(result.length == 0 || candidate.length < result.length)
+                                                result = candidate;
+                                        }
+                                        else
+                                            lastReason = reason;
+                                    }
                                 }
-                                else
-                                    lastReason = reason;
-                                }
-                            }
                             }
                         }
                     }
 
-                    size_t m = 0;
-                    for(; m < modeChoices.size(); m++)
-                        if(++modeIndex[m] < modeChoices[m].size())
-                            break;
-                        else
-                            modeIndex[m] = 0;
-                    modesDone = m >= modeChoices.size();
+                    if(encodeAttempts >= kMaxEncodeAttempts)
+                    {
+                        modesDone = true;
+                    }
+                    else
+                    {
+                        size_t m = 0;
+                        for(; m < modeChoices.size(); m++)
+                            if(++modeIndex[m] < modeChoices[m].size())
+                                break;
+                            else
+                                modeIndex[m] = 0;
+                        modesDone = m >= modeChoices.size();
+                    }
                 }
 
-                if(result.length != 0)
+                if(result.length != 0 || encodeAttempts >= kMaxEncodeAttempts)
                     break;
 
                 size_t m = 0;
@@ -1310,7 +1363,7 @@ namespace xasm
                     break;
             }
 
-            if(result.length != 0)
+            if(result.length != 0 || encodeAttempts >= kMaxEncodeAttempts)
                 break;
         }
 
@@ -1322,7 +1375,9 @@ namespace xasm
             error = "no encoding matches the operands";
             if(!lastReason.empty())
                 error += " (" + lastReason + ")";
-            if(!memoryOperands.empty())
+            if(encodeAttempts >= kMaxEncodeAttempts)
+                error += "; search limit reached, specify operand sizes explicitly";
+            else if(!memoryOperands.empty())
                 error += "; specify the operand size, e.g. 'dword ptr [rax]'";
         }
         else

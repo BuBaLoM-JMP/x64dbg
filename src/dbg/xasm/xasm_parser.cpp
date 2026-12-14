@@ -81,7 +81,29 @@ namespace xasm
         const size_t m = b.size();
         if(n > m + limit || m > n + limit)
             return limit + 1;
-        std::vector<size_t> prev2(m + 1), prev(m + 1), cur(m + 1);
+        // Suggestion scans run over thousands of names on the error path;
+        // keep the three DP rows on the stack for the common short-string
+        // case instead of allocating three vectors per candidate.
+        size_t stackRows[3 * 64];
+        std::vector<size_t> heapRows;
+        size_t* rows = stackRows;
+        if(m + 1 > 64)
+        {
+            heapRows.resize(3 * (m + 1));
+            rows = heapRows.data();
+        }
+        size_t* prev2Data = rows;
+        size_t* prevData = rows + (m + 1);
+        size_t* curData = rows + 2 * (m + 1);
+        struct Row
+        {
+            size_t* data;
+            size_t & operator[](size_t i) { return data[i]; }
+            size_t operator[](size_t i) const { return data[i]; }
+        };
+        Row prev2{ prev2Data };
+        Row prev{ prevData };
+        Row cur{ curData };
         for(size_t j = 0; j <= m; j++)
             prev[j] = j;
         for(size_t i = 1; i <= n; i++)
@@ -232,6 +254,35 @@ namespace xasm
         // arithmetic expressions. Symbols are resolved through the callback.
         class ExprParser
         {
+            // Bounds recursive descent on adversarial input ("((((...1" or
+            // "------1" from the command bar must produce an error, not a
+            // stack overflow that takes the debugger down).
+            static const int kMaxDepth = 128;
+
+            struct DepthGuard
+            {
+                int & depth;
+                ~DepthGuard() { depth--; }
+            };
+
+            bool ParseBaseChecked(const std::string & token, int base, uint64_t & value)
+            {
+                uint64_t result = 0;
+                for(char c : token)
+                {
+                    unsigned digit = (c >= '0' && c <= '9') ? (unsigned)(c - '0') :
+                                     (unsigned)(c - 'a' + 10);
+                    if(result > (UINT64_MAX - digit) / (uint64_t)base)
+                    {
+                        mNumberOverflow = true;
+                        return false;
+                    }
+                    result = result * (uint64_t)base + digit;
+                }
+                value = result;
+                return true;
+            }
+
         public:
             ExprParser(const Options & options, Cursor & cursor, ParseFailure & failure)
                 : mOptions(options), mCursor(cursor), mFailure(failure)
@@ -275,6 +326,7 @@ namespace xasm
 
             bool ParseNumber(uint64_t & value)
             {
+                mNumberOverflow = false;
                 const size_t start = mCursor.Pos();
                 if(!std::isdigit((unsigned char)mCursor.Peek()))
                     return false;
@@ -290,7 +342,13 @@ namespace xasm
                         size_t digits = 0;
                         while(!mCursor.AtEnd())
                         {
-                            char c = (char)std::tolower((unsigned char)mCursor.Peek());
+                            char raw = mCursor.Peek();
+                            if(raw == '_')
+                            {
+                                mCursor.SetPos(mCursor.Pos() + 1);
+                                continue;
+                            }
+                            char c = (char)std::tolower((unsigned char)raw);
                             int digit = -1;
                             if(c >= '0' && c <= '9')
                                 digit = c - '0';
@@ -298,6 +356,15 @@ namespace xasm
                                 digit = c - 'a' + 10;
                             if(digit < 0 || (unsigned)digit >= base)
                                 break;
+                            if(result > (UINT64_MAX - (uint64_t)digit) / base)
+                            {
+                                // An extra hex digit silently wrapping to a
+                                // different immediate is exactly the kind of
+                                // wrong-bytes bug the encoder verification
+                                // cannot catch (the wrapped value matches).
+                                mNumberOverflow = true;
+                                return false;
+                            }
                             result = result * base + (uint64_t)digit;
                             mCursor.SetPos(mCursor.Pos() + 1);
                             digits++;
@@ -338,34 +405,21 @@ namespace xasm
                     }
                     return true;
                 };
-                auto parseBase = [](const std::string & value, int base) -> uint64_t
-                {
-                    uint64_t result = 0;
-                    for(char c : value)
-                    {
-                        int digit = (c >= '0' && c <= '9') ? c - '0' : c - 'a' + 10;
-                        result = result * base + (uint64_t)digit;
-                    }
-                    return result;
-                };
 
                 if(token.size() > 1 && token.back() == 'h' &&
                         allDigits(token.substr(0, token.size() - 1), 16))
                 {
-                    value = parseBase(token.substr(0, token.size() - 1), 16);
-                    return true;
+                    return ParseBaseChecked(token.substr(0, token.size() - 1), 16, value);
                 }
                 if(token.size() > 1 && token.back() == 'b' &&
                         allDigits(token.substr(0, token.size() - 1), 2))
                 {
-                    value = parseBase(token.substr(0, token.size() - 1), 2);
-                    return true;
+                    return ParseBaseChecked(token.substr(0, token.size() - 1), 2, value);
                 }
                 if(token.size() > 1 && (token.back() == 'o' || token.back() == 'q') &&
                         allDigits(token.substr(0, token.size() - 1), 8))
                 {
-                    value = parseBase(token.substr(0, token.size() - 1), 8);
-                    return true;
+                    return ParseBaseChecked(token.substr(0, token.size() - 1), 8, value);
                 }
                 if(token.size() > 1 && (token.back() == 'd' || token.back() == 't') &&
                         allDigits(token.substr(0, token.size() - 1), 10))
@@ -377,8 +431,7 @@ namespace xasm
                     mCursor.SetPos(start);
                     return false;
                 }
-                value = parseBase(token, 10);
-                return true;
+                return ParseBaseChecked(token, 10, value);
             }
 
             bool ParseCharLiteral(uint64_t & value)
@@ -450,6 +503,12 @@ namespace xasm
 
             bool ParseUnary(uint64_t & value)
             {
+                if(++mDepth > kMaxDepth)
+                {
+                    mDepth--;
+                    return Fail("expression is nested too deeply");
+                }
+                DepthGuard guard{ mDepth };
                 mCursor.SkipSpaces();
                 if(mCursor.Consume('+'))
                     return ParseUnary(value);
@@ -490,6 +549,8 @@ namespace xasm
                     value = number;
                     return true;
                 }
+                if(mNumberOverflow)
+                    return Fail("number is too large");
 
                 if(IsIdentStart(mCursor.Peek()))
                 {
@@ -591,7 +652,9 @@ namespace xasm
                         uint64_t rhs;
                         if(!ParseAdd(rhs))
                             return false;
-                        value <<= (rhs & 63);
+                        // Masking the count (& 63) silently turns 1<<64
+                        // into 1; a wide shift of a 64-bit value is 0.
+                        value = rhs >= 64 ? 0 : value << rhs;
                     }
                     else if(mCursor.Peek() == '>' && mCursor.Peek(1) == '>')
                     {
@@ -599,7 +662,7 @@ namespace xasm
                         uint64_t rhs;
                         if(!ParseAdd(rhs))
                             return false;
-                        value >>= (rhs & 63);
+                        value = rhs >= 64 ? 0 : value >> rhs;
                     }
                     else break;
                 }
@@ -667,6 +730,12 @@ namespace xasm
 
             bool ParseLinearFactor(Linear & value)
             {
+                if(++mLinearDepth > kMaxDepth)
+                {
+                    mLinearDepth--;
+                    return Fail("address expression is nested too deeply");
+                }
+                DepthGuard guard{ mLinearDepth };
                 mCursor.SkipSpaces();
                 if(mCursor.Consume('('))
                 {
@@ -684,6 +753,8 @@ namespace xasm
                     value.disp = (int64_t)number;
                     return true;
                 }
+                if(mNumberOverflow)
+                    return Fail("number is too large");
                 if(IsIdentStart(mCursor.Peek()))
                 {
                     std::string word = mCursor.ReadSymbol();
@@ -715,28 +786,34 @@ namespace xasm
                 return Fail("expected a register, number or symbol in the address");
             }
 
-            static bool MultiplyLinear(Linear & value, uint64_t multiplier)
+            // Returns nullptr on success, otherwise a failure reason.
+            static const char* MultiplyLinear(Linear & value, uint64_t multiplier)
             {
                 if(multiplier == 0)
                 {
                     value = Linear();
-                    return true;
+                    return nullptr;
                 }
                 if(value.hasDisp)
                     value.disp = (int64_t)((uint64_t)value.disp * multiplier);
+                if(value.hasBase && value.hasIndex)
+                    return "cannot multiply a compound address expression";
                 if(value.hasBase)
                 {
                     value.hasIndex = true;
                     value.index = value.base;
                     value.hasBase = false;
+                    value.scale = 1;
                 }
                 if(value.hasIndex)
                 {
-                    if(multiplier != 1 && multiplier != 2 && multiplier != 4 && multiplier != 8)
-                        return false;
-                    value.scale = (uint8_t)multiplier;
+                    // Scales compose: (rax*2)*4 is rax*8, not rax*4.
+                    uint64_t scale = (uint64_t)value.scale * multiplier;
+                    if(scale != 1 && scale != 2 && scale != 4 && scale != 8)
+                        return "address scale must be 1, 2, 4 or 8";
+                    value.scale = (uint8_t)scale;
                 }
-                return true;
+                return nullptr;
             }
 
             bool ParseLinearTerm(Linear & value)
@@ -751,14 +828,19 @@ namespace xasm
                         return false;
                     if(rhs.hasRegister())
                         return Fail("cannot multiply two registers in an address");
-                    if(!MultiplyLinear(value, (uint64_t)rhs.disp))
-                        return Fail("address scale must be 1, 2, 4 or 8");
+                    if(const char* why = MultiplyLinear(value, (uint64_t)rhs.disp))
+                        return Fail(why);
                 }
                 return true;
             }
 
-            static bool MergeLinear(Linear & target, const Linear & source, bool subtract)
+            // Returns nullptr on success, otherwise a failure reason.
+            // Only the displacement can be subtracted; "[rax-rbx]" used to
+            // silently encode as "[rax+rbx]".
+            static const char* MergeLinear(Linear & target, const Linear & source, bool subtract)
             {
+                if(subtract && source.hasRegister())
+                    return "cannot subtract a register in an address expression";
                 if(source.hasBase)
                 {
                     if(!target.hasBase)
@@ -772,7 +854,7 @@ namespace xasm
                         target.index = source.base;
                         target.scale = 1;
                     }
-                    else return false;
+                    else return "too many registers in an address";
                 }
                 if(source.hasIndex)
                 {
@@ -782,14 +864,14 @@ namespace xasm
                         target.index = source.index;
                         target.scale = source.scale;
                     }
-                    else return false;
+                    else return "too many registers in an address";
                 }
                 if(source.hasDisp)
                 {
                     target.hasDisp = true;
                     target.disp += subtract ? -source.disp : source.disp;
                 }
-                return true;
+                return nullptr;
             }
 
             bool ParseLinearAdd(Linear & value)
@@ -809,8 +891,8 @@ namespace xasm
                     Linear rhs;
                     if(!ParseLinearTerm(rhs))
                         return false;
-                    if(!MergeLinear(value, rhs, subtract))
-                        return Fail("too many registers in an address");
+                    if(const char* why = MergeLinear(value, rhs, subtract))
+                        return Fail(why);
                 }
                 return true;
             }
@@ -818,6 +900,9 @@ namespace xasm
             const Options & mOptions;
             Cursor & mCursor;
             ParseFailure & mFailure;
+            int mDepth = 0;
+            int mLinearDepth = 0;
+            bool mNumberOverflow = false;
         };
 
         bool IsSegmentName(const std::string & word)
@@ -1110,9 +1195,32 @@ namespace xasm
                 uint64_t offset = 0;
                 if(!expr.ParseImmediate(offset))
                     return false;
+                // The fields are 16/32 bits wide; values that do not fit
+                // (ignoring sign extension) must be rejected instead of
+                // being silently truncated here and matched against the
+                // truncated value during encoder verification.
+                auto fits = [](uint64_t v, unsigned bits) -> bool
+                {
+                    const uint64_t mask = (1ull << bits) - 1;
+                    const uint64_t high = v & ~mask;
+                    return high == 0 || high == ~mask;
+                };
+                if(!fits(value, 16) || !fits(offset, 32))
+                {
+                    failure.message = "far pointer segment/offset does not fit";
+                    failure.position = cursor.Pos();
+                    return false;
+                }
                 operand.type = OperandType::Pointer;
                 operand.ptrSegment = (uint16_t)value;
                 operand.ptrOffset = (uint32_t)offset;
+                cursor.SkipSpaces();
+                if(!cursor.AtEnd())
+                {
+                    failure.message = "unexpected text after the far pointer";
+                    failure.position = cursor.Pos();
+                    return false;
+                }
                 return true;
             }
 
@@ -1145,7 +1253,9 @@ namespace xasm
                 char c = text[i];
                 if(quoted)
                 {
-                    if(c == '\'' && (i == 0 || text[i - 1] != '\\'))
+                    if(c == '\\')
+                        i++; // skip the escaped character (handles '\\' too)
+                    else if(c == '\'')
                         quoted = false;
                     continue;
                 }
@@ -1248,10 +1358,17 @@ namespace xasm
             }
         }
 
-        // "mov rax 23443": retry with a top-level space as separator.
-        bool ParseImplicitOperands(const Options & options, const std::string & text,
-                                   Instruction & instruction, ParseFailure & failure)
+        // "mov rax 23443", "imul rax rbx 5": retry with top-level spaces as
+        // separators. Splits are tried left to right; the remainder is first
+        // tried as a single operand (so "mov eax 1 + 2" keeps working) and
+        // then recursively. The total search effort is capped: with a
+        // pathological long input this runs on the GUI validation path and
+        // must stay well below a frame's budget.
+        bool ParseImplicitOperandsRec(const Options & options, const std::string & text,
+                                      std::vector<Operand> & out, int maxOperands, int & attempts)
         {
+            if(maxOperands < 2 || attempts > 512)
+                return false;
             int depth = 0;
             bool quoted = false;
             for(size_t i = 1; i < text.size(); i++)
@@ -1259,7 +1376,9 @@ namespace xasm
                 char c = text[i];
                 if(quoted)
                 {
-                    if(c == '\'' && text[i - 1] != '\\')
+                    if(c == '\\')
+                        i++; // skip the escaped character
+                    else if(c == '\'')
                         quoted = false;
                     continue;
                 }
@@ -1279,20 +1398,45 @@ namespace xasm
                 if(left.empty() || right.empty())
                     continue;
 
+                attempts++;
                 Operand first;
                 ParseFailure firstFailure;
                 if(!ParseOperand(options, left, first, firstFailure))
                     continue;
+                attempts++;
                 Operand second;
                 ParseFailure secondFailure;
-                if(!ParseOperand(options, right, second, secondFailure))
-                    continue;
-                instruction.operands.clear();
-                instruction.operands.push_back(first);
-                instruction.operands.push_back(second);
-                return true;
+                if(ParseOperand(options, right, second, secondFailure))
+                {
+                    out.clear();
+                    out.push_back(first);
+                    out.push_back(second);
+                    return true;
+                }
+                std::vector<Operand> rest;
+                if(ParseImplicitOperandsRec(options, right, rest, maxOperands - 1, attempts))
+                {
+                    out.clear();
+                    out.push_back(first);
+                    out.insert(out.end(), rest.begin(), rest.end());
+                    return true;
+                }
             }
             return false;
+        }
+
+        bool ParseImplicitOperands(const Options & options, const std::string & text,
+                                   Instruction & instruction, ParseFailure & failure)
+        {
+            (void)failure;
+            if(text.size() > 1024)
+                return false;
+            std::vector<Operand> operands;
+            int attempts = 0;
+            if(!ParseImplicitOperandsRec(options, text, operands, 5, attempts))
+                return false;
+            instruction.operands = operands;
+            return true;
         }
 
         void ApplyDecorators(Instruction & instruction)
@@ -1337,16 +1481,30 @@ namespace xasm
     {
         instruction = Instruction();
 
-        // Strip comments outside quotes; tabs become spaces.
+        // Strip comments outside quotes; tabs become spaces. Escaped
+        // characters inside a char literal ('\'') must not end the quote.
         std::string normalized;
         normalized.reserve(text.size());
         bool quoted = false;
         for(size_t i = 0; i < text.size(); i++)
         {
             char c = text[i];
+            if(quoted)
+            {
+                normalized.push_back(c);
+                if(c == '\\' && i + 1 < text.size())
+                    normalized.push_back(text[++i]);
+                else if(c == '\'')
+                    quoted = false;
+                continue;
+            }
             if(c == '\'')
-                quoted = !quoted;
-            if(!quoted && (c == ';' || (c == '/' && i + 1 < text.size() && text[i + 1] == '/')))
+            {
+                quoted = true;
+                normalized.push_back(c);
+                continue;
+            }
+            if(c == ';' || (c == '/' && i + 1 < text.size() && text[i + 1] == '/'))
                 break;
             if(c == '\t')
                 c = ' ';

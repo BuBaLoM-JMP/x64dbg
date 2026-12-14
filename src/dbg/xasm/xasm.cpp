@@ -29,31 +29,55 @@ namespace xasm
                 return name ? name : "?";
             };
 
+            // Registers that only exist in 64-bit mode: r8-r15 in every width
+            // (the width lookup alone reports 32 for R8D in legacy mode) and
+            // the 64-bit forms rax-r15 (width 0 in legacy mode).
+            const auto unavailableIn32Bit = [](ZydisRegister reg) -> bool
+            {
+                switch(ZydisRegisterGetClass(reg))
+                {
+                case ZYDIS_REGCLASS_GPR8:
+                case ZYDIS_REGCLASS_GPR16:
+                case ZYDIS_REGCLASS_GPR32:
+                case ZYDIS_REGCLASS_GPR64:
+                    break;
+                default:
+                    return false;
+                }
+                if(ZydisRegisterGetId(reg) >= 8)
+                    return true;
+                unsigned w64 = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, reg);
+                unsigned w32 = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LEGACY_32, reg);
+                return w64 == 64 && w32 == 0;
+            };
+
+            const auto checkRegister = [&](ZydisRegister reg) -> std::string
+            {
+                if(options.mode == Mode::X86 && reg != ZYDIS_REGISTER_NONE &&
+                        unavailableIn32Bit(reg))
+                    return "register '" + registerName(reg) +
+                           "' is not available in 32-bit mode";
+                return std::string();
+            };
+
             for(const auto & operand : instruction.operands)
             {
                 if(operand.type == OperandType::Register)
                 {
-                    if(options.mode == Mode::X86)
-                    {
-                        unsigned w64 = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, operand.reg);
-                        unsigned w32 = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LEGACY_32, operand.reg);
-                        if(w64 == 64 && w32 == 0)
-                            return "register '" + registerName(operand.reg) +
-                                   "' is not available in 32-bit mode";
-                    }
+                    std::string error = checkRegister(operand.reg);
+                    if(!error.empty())
+                        return error;
                 }
                 else if(operand.type == OperandType::Memory)
                 {
                     if(options.mode == Mode::X86 && operand.mem.ripRelative)
                         return "RIP-relative addressing is not available in 32-bit mode";
-                    if(operand.mem.base != ZYDIS_REGISTER_NONE)
-                    {
-                        unsigned w64 = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, operand.mem.base);
-                        unsigned w32 = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LEGACY_32, operand.mem.base);
-                        if(options.mode == Mode::X86 && w64 == 64 && w32 == 0)
-                            return "register '" + registerName(operand.mem.base) +
-                                   "' is not available in 32-bit mode";
-                    }
+                    std::string error = checkRegister(operand.mem.base);
+                    if(!error.empty())
+                        return error;
+                    error = checkRegister(operand.mem.index);
+                    if(!error.empty())
+                        return error;
                 }
                 if(operand.zeroing && !operand.hasMask)
                     return "zeroing '{z}' requires a mask register";
