@@ -219,6 +219,20 @@ namespace DisasmHeuristics
             setFlag(eflags, 11, ((a ^ b) & (a ^ result) & (uint64_t(1) << (bits - 1))) != 0); // OF
         }
 
+        void setFlagsFromAdd(uint32_t & eflags, uint64_t a, uint64_t b, uint64_t result, unsigned bits)
+        {
+            const uint64_t mask = maskForBits(bits);
+            a &= mask;
+            b &= mask;
+            result &= mask;
+            eflags = kEflagsAllMask;
+            setFlag(eflags, 6, result == 0);                     // ZF
+            setFlag(eflags, 7, ((result >> (bits - 1)) & 1) != 0); // SF
+            setFlag(eflags, 2, parityEven(uint8_t(result & 0xFF))); // PF
+            setFlag(eflags, 0, bits >= 64 ? (result < a) : ((a + b) > mask)); // CF: carry out
+            setFlag(eflags, 11, (((a ^ result) & (b ^ result)) & (uint64_t(1) << (bits - 1))) != 0); // OF
+        }
+
         void setFlagsFromLogical(uint32_t & eflags, uint64_t result, unsigned bits)
         {
             const uint64_t mask = maskForBits(bits);
@@ -275,6 +289,10 @@ namespace DisasmHeuristics
             return "overlapping-instruction";
         case FindingType::JumpOverJunk:
             return "jump-over-junk";
+        case FindingType::UselessInstruction:
+            return "useless-instruction";
+        case FindingType::JumpToNext:
+            return "jump-to-next";
         default:
             return "?";
         }
@@ -309,6 +327,45 @@ namespace DisasmHeuristics
             if(range.executable)
                 hasExecutable = true;
         mAllExecutable = !hasExecutable;
+
+        // Packed-range detection by byte entropy. Real x86-64 code samples
+        // around 5.5-6.8 bits/byte; compressed or encrypted payloads (the
+        // SteamStub section in Steam-shipped binaries is the canonical
+        // example: the entry point lives there while the game body stays
+        // plain) sit at ~7.9+. Decoding such bytes as instructions and
+        // classifying the result is meaningless, so packed ranges are
+        // excluded from dead-code scanning and from findings.
+        for(auto & range : mRanges)
+        {
+            if(!range.executable || range.end <= range.start || range.start < mBase)
+                continue;
+            const size_t begin = size_t(range.start - mBase);
+            const size_t length = size_t(range.end - range.start);
+            const size_t available = length <= mSize - begin ? length : mSize - begin;
+            const size_t sampleSize = std::min<size_t>(available, 64 * 1024);
+            if(sampleSize < 4096)
+                continue;
+            const size_t stride = std::max<size_t>(1, available / sampleSize);
+            size_t histogram[256] = {};
+            size_t sampled = 0;
+            for(size_t off = begin; off < begin + available; off += stride)
+            {
+                histogram[mData[off]]++;
+                sampled++;
+            }
+            if(sampled == 0)
+                continue;
+            double entropy = 0.0;
+            for(size_t count : histogram)
+            {
+                if(count == 0)
+                    continue;
+                const double p = double(count) / double(sampled);
+                entropy -= p * (std::log(p) / std::log(2.0));
+            }
+            if(entropy >= 7.8)
+                range.packed = true;
+        }
 
         mDecode.assign(mSize, 0);
         mCover.assign(mSize, CoverNone);
@@ -539,11 +596,303 @@ namespace DisasmHeuristics
         mResult.stats.weakAnchors = added;
     }
 
+    // Switch tables reached through a register:
+    //   movsxd rax, dword ptr [table + rcx*4]
+    //   add rax, tableBase
+    //   jmp rax
+    // (also the zero-extending mov form, the qword absolute form
+    // mov rax, [table+rcx*8], and mov rax, [rip+ptr]; jmp rax). The scan
+    // walks the contiguous instruction chain that ends at the jump. When
+    // the base register is not a chain-local constant (kernelbase passes the
+    // module base in a register: mov ecx,[rbx+rax*4+tableRva]; add rcx,rbx;
+    // jmp rcx) the plausible base values are hypothesized. Table entries
+    // are accepted only as a run of at least two consecutive entries
+    // landing on decodable executable instructions under exactly one
+    // consistent interpretation, which keeps coincidental data from
+    // becoming fake anchors.
+    void Engine::resolveRegisterJumpTargets(Address address, std::vector<Address> & targets)
+    {
+        if(mReachable.empty() || mZydis.OpCount() == 0)
+            return;
+        const auto & jmpOp = mZydis[0];
+        if(jmpOp.type != ZYDIS_OPERAND_TYPE_REGISTER)
+            return;
+        const ZydisRegister jumpReg = largestRegister(jmpOp.reg.value);
+        if(jumpReg == ZYDIS_REGISTER_NONE || jumpReg == ZYDIS_REGISTER_RSP ||
+           jumpReg == ZYDIS_REGISTER_RIP || jumpReg == ZYDIS_REGISTER_RBP)
+            return;
+
+        auto readBytes = [this](Address where, void* dest, size_t size) -> bool
+        {
+            if(!InRange(where) || (where - mBase) + size > mSize)
+                return false;
+            memcpy(dest, mData + (where - mBase), size);
+            return true;
+        };
+        auto addTarget = [this, &targets](Address target)
+        {
+            if(InRange(target) && IsExecutable(target))
+            {
+                targets.push_back(target);
+                mResult.stats.jumpTableTargets++;
+            }
+        };
+
+        // Contiguous chain ending at the jump, newest first. The jump
+        // instruction itself is already in mReachable and is skipped.
+        std::vector<Address> chain;
+        Address expectedEnd = address;
+        for(size_t i = mReachable.size(); i-- > 0 && chain.size() < 16;)
+        {
+            const auto & insn = mReachable[i];
+            if(insn.address == address)
+                continue;
+            if(insn.address + insn.length != expectedEnd)
+                break;
+            chain.push_back(insn.address);
+            expectedEnd = insn.address;
+        }
+        if(chain.empty())
+            return;
+
+        // Note: mem fields are passed by value because decode() inside the
+        // scan below overwrites the shared Zydis operand buffer.
+        // Constant value of a register defined earlier in the chain
+        // (lea reg,[rip+d] / mov reg,imm), used for the table base register
+        // and for the base adjustment register.
+        auto resolveRegConst = [this, &chain](size_t fromIndex, ZydisRegister reg, Address & value) -> bool
+        {
+            for(size_t b = fromIndex + 1; b < chain.size(); b++)
+            {
+                Decoded decoded;
+                if(!decode(chain[b], decoded) || mZydis.OpCount() < 2)
+                    continue;
+                const auto & dst = mZydis[0];
+                if(dst.type != ZYDIS_OPERAND_TYPE_REGISTER || largestRegister(dst.reg.value) != reg)
+                    continue;
+                const auto & src = mZydis[1];
+                if(mZydis.GetId() == ZYDIS_MNEMONIC_LEA && src.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   src.mem.base == ZYDIS_REGISTER_RIP && src.mem.index == ZYDIS_REGISTER_NONE)
+                {
+                    value = Address(src.mem.disp.value) + chain[b] + decoded.length;
+                    return true;
+                }
+                if(mZydis.GetId() == ZYDIS_MNEMONIC_MOV && src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                {
+                    value = Address(src.imm.value.u);
+                    return true;
+                }
+                return false; // first writer decides
+            }
+            return false;
+        };
+
+        // Interpretations of the table address. When the base register is
+        // not a chain-local constant (the common kernelbase idiom passes the
+        // module base in a register: mov ecx,[rbx+rax*4+tableRva];
+        // add rcx,rbx; jmp rcx) it is hypothesized instead and the
+        // acceptance rules below require one consistent interpretation.
+        struct TableHypothesis { Address table; Address base; bool guessed; };
+        std::vector<TableHypothesis> hypotheses;
+        uint8_t entrySize = 0; // 4 = int32 offsets, 8 = absolute pointers
+        ZydisRegister loadBaseReg = ZYDIS_REGISTER_NONE;
+        // The base added to the loaded offset (add reg,imm/reg between the
+        // load and the jump) pins down the entry interpretation: MSVC adds
+        // the table address itself. Without it the interpretation must be
+        // unambiguous, otherwise coincidental executable addresses in .text
+        // produce fake anchors that land inside real instructions.
+        bool addBaseKnown = false;
+        Address addBase = 0;
+        ZydisRegister addSrcReg = ZYDIS_REGISTER_NONE;
+        for(size_t c = 0; c < chain.size() && hypotheses.empty(); c++)
+        {
+            Decoded decoded;
+            if(!decode(chain[c], decoded))
+                return;
+            if(mZydis.OpCount() < 2)
+                continue;
+            const auto & dst = mZydis[0];
+            const auto & src = mZydis[1];
+            if(dst.type != ZYDIS_OPERAND_TYPE_REGISTER || largestRegister(dst.reg.value) != jumpReg)
+                continue;
+
+            const auto id = mZydis.GetId();
+            const bool isLoad = id == ZYDIS_MNEMONIC_MOVSXD || id == ZYDIS_MNEMONIC_MOV ||
+                                id == ZYDIS_MNEMONIC_MOVZX || id == ZYDIS_MNEMONIC_MOVSX;
+            if(isLoad && src.type == ZYDIS_OPERAND_TYPE_MEMORY)
+            {
+                const auto & mem = src.mem;
+                if(mem.index != ZYDIS_REGISTER_NONE && mem.base != ZYDIS_REGISTER_RIP &&
+                   ((mem.scale == 4 && src.size == 32) || (mem.scale == 8 && src.size == 64)))
+                {
+                    entrySize = mem.scale == 4 ? 4 : 8;
+                    loadBaseReg = largestRegister(mem.base);
+                    const int64_t disp = mem.disp.value;
+                    if(mem.base == ZYDIS_REGISTER_NONE)
+                    {
+                        hypotheses.push_back({ Address(disp), 0, false });
+                    }
+                    else
+                    {
+                        Address constBase = 0;
+                        if(resolveRegConst(c, loadBaseReg, constBase))
+                            hypotheses.push_back({ constBase + Address(disp), constBase, false });
+                        else
+                        {
+                            hypotheses.push_back({ mBase + Address(disp), mBase, true });
+                            hypotheses.push_back({ Address(disp), 0, true });
+                        }
+                    }
+                    break;
+                }
+                if(mem.index == ZYDIS_REGISTER_NONE && mem.base == ZYDIS_REGISTER_RIP && src.size == 64)
+                {
+                    // mov reg, [rip+ptr]; jmp reg: one absolute pointer.
+                    const Address slot = Address(mem.disp.value) + chain[c] + decoded.length;
+                    uint64_t pointer = 0;
+                    if(readBytes(slot, &pointer, sizeof(pointer)))
+                        addTarget(Address(pointer));
+                    return;
+                }
+                return; // defines the jump register some other way
+            }
+            // Between the load and the jump only the base adjustment is
+            // expected (add reg,imm/reg or lea reg,[reg+...]); any other
+            // definition of the jump register breaks the pattern.
+            if(id == ZYDIS_MNEMONIC_ADD)
+            {
+                if(!addBaseKnown && src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                {
+                    addBase = Address(src.imm.value.u);
+                    addBaseKnown = true;
+                }
+                else if(!addBaseKnown && src.type == ZYDIS_OPERAND_TYPE_REGISTER)
+                {
+                    addSrcReg = largestRegister(src.reg.value);
+                    Address value = 0;
+                    if(resolveRegConst(c, addSrcReg, value))
+                    {
+                        addBase = value;
+                        addBaseKnown = true;
+                    }
+                }
+                continue;
+            }
+            if(id == ZYDIS_MNEMONIC_LEA && src.type == ZYDIS_OPERAND_TYPE_MEMORY)
+                continue;
+            return;
+        }
+        if(hypotheses.empty())
+            return;
+
+        if(entrySize == 4)
+        {
+            struct Candidate { Address table; Address base; size_t streak; };
+            std::vector<Candidate> candidates;
+            for(const auto & hyp : hypotheses)
+            {
+                Address bases[4];
+                size_t baseCount = 0;
+                auto pushBase = [&bases, &baseCount](Address b)
+                {
+                    for(size_t i = 0; i < baseCount; i++)
+                        if(bases[i] == b)
+                            return;
+                    bases[baseCount++] = b;
+                };
+                if(addBaseKnown)
+                {
+                    pushBase(addBase);
+                }
+                else if(hyp.guessed && addSrcReg != ZYDIS_REGISTER_NONE && addSrcReg == loadBaseReg)
+                {
+                    // add reg, baseReg: by construction the targets are
+                    // hyp.base + entry for the hypothesized base register.
+                    pushBase(hyp.base);
+                }
+                else
+                {
+                    pushBase(hyp.table);
+                    pushBase(mBase);
+                    pushBase(0);
+                    if(hyp.guessed)
+                        pushBase(hyp.base);
+                }
+                for(size_t bi = 0; bi < baseCount; bi++)
+                {
+                    const Address entryBase = bases[bi];
+                    size_t streak = 0;
+                    for(Address entry = hyp.table; streak < mOptions.maxJumpTableEntries; entry += 4, streak++)
+                    {
+                        int32_t value = 0;
+                        if(!readBytes(entry, &value, sizeof(value)))
+                            break;
+                        const Address target = entryBase + Address(int64_t(value));
+                        if(!InRange(target) || !IsExecutable(target))
+                            break;
+                        Decoded targetDecoded;
+                        if(!decode(target, targetDecoded))
+                            break;
+                    }
+                    if(streak >= 2)
+                        candidates.push_back({ hyp.table, entryBase, streak });
+                }
+            }
+            if(candidates.size() != 1)
+                return;
+            const auto & chosen = candidates[0];
+            for(size_t i = 0; i < chosen.streak; i++)
+            {
+                int32_t value = 0;
+                if(!readBytes(chosen.table + Address(i * 4), &value, sizeof(value)))
+                    break;
+                addTarget(chosen.base + Address(int64_t(value)));
+            }
+            return;
+        }
+
+        // Absolute qword entries: accept only when exactly one hypothesis
+        // yields a run of at least two decodable targets.
+        std::vector<Address> collected;
+        size_t goodHypotheses = 0;
+        for(const auto & hyp : hypotheses)
+        {
+            std::vector<Address> current;
+            for(Address entry = hyp.table; current.size() < mOptions.maxJumpTableEntries; entry += 8)
+            {
+                uint64_t value = 0;
+                if(!readBytes(entry, &value, sizeof(value)) || value == 0)
+                    break;
+                const auto target = Address(value);
+                if(!InRange(target) || !IsExecutable(target))
+                    break;
+                Decoded targetDecoded;
+                if(!decode(target, targetDecoded))
+                    break;
+                current.push_back(target);
+            }
+            if(current.size() >= 2)
+            {
+                goodHypotheses++;
+                collected = current;
+            }
+        }
+        if(goodHypotheses != 1)
+            return;
+        for(auto target : collected)
+            addTarget(target);
+    }
+
     void Engine::resolveJumpTargets(Address address, const Decoded & decoded, std::vector<Address>& targets)
     {
         if(!mOptions.followJumpTables || !decoded.indirect || mZydis.OpCount() == 0)
             return;
         const auto & op = mZydis[0];
+        if(op.type == ZYDIS_OPERAND_TYPE_REGISTER)
+        {
+            resolveRegisterJumpTargets(address, targets);
+            return;
+        }
         if(op.type != ZYDIS_OPERAND_TYPE_MEMORY)
             return;
 
@@ -621,6 +970,16 @@ namespace DisasmHeuristics
         return InRange(address) && IsExecutable(address);
     }
 
+    bool Engine::isPacked(Address address) const
+    {
+        if(mAllExecutable)
+            return false;
+        for(const auto & range : mRanges)
+            if(range.executable && range.packed && address >= range.start && address < range.end)
+                return true;
+        return false;
+    }
+
     bool Engine::isBlockStart(Address address) const
     {
         return std::binary_search(mBlockStarts.begin(), mBlockStarts.end(), address);
@@ -639,6 +998,8 @@ namespace DisasmHeuristics
 
         std::deque<Address> work(anchors.begin(), anchors.end());
         mResult.stats.anchors = anchors.size();
+        while(true)
+        {
         while(!work.empty())
         {
             const Address seed = work.front();
@@ -648,6 +1009,12 @@ namespace DisasmHeuristics
 
             Address address = seed;
             bool recordedEntry = false;
+            // "push imm; ret" transfers control to the pushed immediate;
+            // remember an immediately preceding push so the ret can enqueue
+            // its target (the obfuscation detector reports the idiom, the
+            // walk itself must also follow it or the target block looks dead).
+            Address pendingPushTarget = 0;
+            bool hasPendingPush = false;
             while(true)
             {
                 if(!anchorAllowed(address) || isStart(address))
@@ -670,7 +1037,7 @@ namespace DisasmHeuristics
                     if(decode(owner, ownerDecoded))
                     {
                         addFinding(address, FindingType::OverlappingInstruction,
-                                   "target points into the instruction at 0x" + std::to_string(owner));
+                                   "target points into the instruction at " + hexAddress(owner));
                         addRegion(owner, owner + ownerDecoded.length, RegionKind::Overlap, 0.0, 1,
                                   "overlapping instruction");
                     }
@@ -690,7 +1057,7 @@ namespace DisasmHeuristics
                     {
                         overlapsStart = true;
                         addFinding(address + i, FindingType::OverlappingInstruction,
-                                   "instruction at 0x" + std::to_string(address) + " overlaps it");
+                                   "instruction at " + hexAddress(address) + " overlaps it");
                         break;
                     }
                 }
@@ -710,6 +1077,17 @@ namespace DisasmHeuristics
 
                 mReachable.push_back({ address, decoded.target, decoded.length, decoded.flags, decoded.hasTarget });
                 collectReferences(address, decoded);
+
+                {
+                    const bool isPushImm = mZydis.GetId() == ZYDIS_MNEMONIC_PUSH && mZydis.OpCount() >= 1 &&
+                                           mZydis[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                    if((decoded.flags & InsnTerm) && mZydis.IsRet() && hasPendingPush &&
+                       anchorAllowed(pendingPushTarget))
+                        work.push_back(pendingPushTarget);
+                    hasPendingPush = isPushImm;
+                    if(isPushImm)
+                        pendingPushTarget = Address(mZydis[0].imm.value.u);
+                }
                 if(decoded.hasTarget)
                     mTargets.push_back(decoded.target);
 
@@ -757,6 +1135,26 @@ namespace DisasmHeuristics
                     break;
                 address = next;
             }
+        }
+
+        // Second phase (fixpoint): code references collected during the
+        // walk (lea/mov immediates materializing function addresses) that
+        // point into executable ranges are weak anchors. Their targets are
+        // often small helpers stored into registration tables on the stack
+        // or in data; without this pass they are misclassified as dead.
+        if(!mOptions.followCodeRefs)
+            break;
+        std::vector<Address> candidates;
+        for(const auto reference : mDataRefs)
+            if(anchorAllowed(reference) && !isStart(reference))
+                candidates.push_back(reference);
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        mResult.stats.weakAnchors += candidates.size();
+        for(const auto reference : candidates)
+            work.push_back(reference);
+        if(work.empty())
+            break;
         }
 
         mBlockStarts.insert(mBlockStarts.end(), mTargets.begin(), mTargets.end());
@@ -830,7 +1228,7 @@ namespace DisasmHeuristics
 
             markCover(gapStart, gapSize, CoverJunk);
             addRegion(gapStart, gapEnd, RegionKind::Junk, 0.9, uint32_t(instructions),
-                      "bytes skipped by the jump at 0x" + std::to_string(instruction.address));
+                      "bytes skipped by the jump at " + hexAddress(instruction.address));
             addFinding(instruction.address, FindingType::JumpOverJunk,
                        "unconditional jump skips " + std::to_string(gapSize) + " byte(s)");
         }
@@ -839,7 +1237,7 @@ namespace DisasmHeuristics
     bool Engine::evaluateIsland(Address start, IslandInfo & island) const
     {
         island = IslandInfo();
-        if(!IsExecutable(start))
+        if(!IsExecutable(start) || isPacked(start))
             return false;
 
         Address address = start;
@@ -1089,7 +1487,7 @@ namespace DisasmHeuristics
         else
         {
             for(const auto & range : mRanges)
-                if(range.executable)
+                if(range.executable && !range.packed)
                     scan(std::max(range.start, mBase), std::min(range.end, mBase + mSize));
         }
     }
@@ -1124,6 +1522,116 @@ namespace DisasmHeuristics
                     Decoded decodedSecond;
                     if(decode(second.address, decodedSecond) && mZydis.GetId() == ZYDIS_MNEMONIC_RET)
                         addFinding(first.address, FindingType::PushRet, "push/ret transfers control through the stack");
+                }
+            }
+        }
+
+        // ---- useless identity instructions and trivial jumps -------------
+        // Morphing passes sprinkle identity operations (mov reg,reg,
+        // lea reg,[reg], add reg,0, push/pop of one register, jumps to the
+        // very next instruction) that compilers essentially never emit.
+        // The hotpatch filler "mov edi, edi" is deliberately excluded.
+        for(size_t i = 0; i < mReachable.size(); i++)
+        {
+            const auto & insn = mReachable[i];
+            Decoded decoded;
+            if(!decode(insn.address, decoded))
+                continue;
+            const auto id = mZydis.GetId();
+            const auto opCount = mZydis.OpCount();
+
+            if(insn.hasTarget && (insn.flags & (InsnJump | InsnCond)) &&
+               insn.target == insn.address + insn.length)
+            {
+                addFinding(insn.address, FindingType::JumpToNext,
+                           (insn.flags & InsnCond) ? "conditional jump to the following instruction"
+                                                   : "unconditional jump to the following instruction");
+                continue;
+            }
+
+            const char* useless = nullptr;
+            ZydisRegister pushRegister = ZYDIS_REGISTER_NONE;
+            if(opCount >= 2)
+            {
+                const auto & dst = mZydis[0];
+                const auto & src = mZydis[1];
+                if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER && src.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                   dst.reg.value == src.reg.value)
+                {
+                    // A 32-bit "mov eax, eax" is NOT an identity in 64-bit
+                    // code: it zero-extends into rax, and optimizing
+                    // compilers emit it deliberately before a 64-bit use
+                    // (thousands of hits on real images). 8/16-bit forms
+                    // leave the upper bits untouched and stay flag-worthy,
+                    // as do 64-bit forms.
+                    bool identityMove = (id == ZYDIS_MNEMONIC_MOV && dst.size != 32) ||
+                                        id == ZYDIS_MNEMONIC_XCHG ||
+                                        id == ZYDIS_MNEMONIC_MOVZX || id == ZYDIS_MNEMONIC_MOVSX ||
+                                        id == ZYDIS_MNEMONIC_MOVSXD;
+                    if(!identityMove)
+                    {
+                        if(const char* name = ZydisMnemonicGetString(id))
+                            identityMove = name[0] == 'c' && name[1] == 'm' && name[2] == 'o' && name[3] == 'v';
+                    }
+                    if(identityMove && !(id == ZYDIS_MNEMONIC_MOV && dst.reg.value == ZYDIS_REGISTER_EDI))
+                        useless = "register copied onto itself";
+                }
+                else if(id == ZYDIS_MNEMONIC_LEA && dst.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                        src.type == ZYDIS_OPERAND_TYPE_MEMORY)
+                {
+                    const bool identityBase = src.mem.index == ZYDIS_REGISTER_NONE &&
+                                              src.mem.base == dst.reg.value && src.mem.disp.value == 0;
+                    const bool identityIndex = src.mem.base == ZYDIS_REGISTER_NONE &&
+                                               src.mem.index == dst.reg.value && src.mem.scale == 1 &&
+                                               src.mem.disp.value == 0;
+                    if(identityBase || identityIndex)
+                        useless = "lea reg, [reg] is the identity";
+                }
+                else if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER && src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                {
+                    const uint64_t mask = maskForBits(dst.size);
+                    const uint64_t imm = src.imm.value.u & mask;
+                    switch(id)
+                    {
+                    case ZYDIS_MNEMONIC_ADD:
+                    case ZYDIS_MNEMONIC_SUB:
+                    case ZYDIS_MNEMONIC_OR:
+                    case ZYDIS_MNEMONIC_XOR:
+                    case ZYDIS_MNEMONIC_SHL:
+                    case ZYDIS_MNEMONIC_SHR:
+                    case ZYDIS_MNEMONIC_SAR:
+                    case ZYDIS_MNEMONIC_ROL:
+                    case ZYDIS_MNEMONIC_ROR:
+                    case ZYDIS_MNEMONIC_RCL:
+                    case ZYDIS_MNEMONIC_RCR:
+                        if(imm == 0)
+                            useless = "identity arithmetic with zero";
+                        break;
+                    case ZYDIS_MNEMONIC_AND:
+                        if(imm == mask)
+                            useless = "and reg, -1 is the identity";
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+            if(id == ZYDIS_MNEMONIC_PUSH && opCount >= 1 && mZydis[0].type == ZYDIS_OPERAND_TYPE_REGISTER)
+                pushRegister = mZydis[0].reg.value;
+            if(useless)
+                addFinding(insn.address, FindingType::UselessInstruction, useless);
+
+            if(pushRegister != ZYDIS_REGISTER_NONE && i + 1 < mReachable.size())
+            {
+                const auto & next = mReachable[i + 1];
+                if(next.address == insn.address + insn.length)
+                {
+                    Decoded nextDecoded;
+                    if(decode(next.address, nextDecoded) && mZydis.GetId() == ZYDIS_MNEMONIC_POP &&
+                       mZydis.OpCount() >= 1 && mZydis[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       mZydis[0].reg.value == pushRegister)
+                        addFinding(insn.address, FindingType::UselessInstruction,
+                                   "push/pop of the same register cancels out");
                 }
             }
         }
@@ -1352,12 +1860,13 @@ namespace DisasmHeuristics
                         eraseRegister(dst.reg.value);
                 }
             }
-            else if((id == ZYDIS_MNEMONIC_XOR || id == ZYDIS_MNEMONIC_SUB) && opCount >= 2)
+            else if((id == ZYDIS_MNEMONIC_XOR || id == ZYDIS_MNEMONIC_SUB || id == ZYDIS_MNEMONIC_ADD) && opCount >= 2)
             {
                 const auto & dst = mZydis[0];
                 const auto & src = mZydis[1];
                 if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER && src.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                   largestRegister(dst.reg.value) == largestRegister(src.reg.value))
+                   largestRegister(dst.reg.value) == largestRegister(src.reg.value) &&
+                   id != ZYDIS_MNEMONIC_ADD)
                 {
                     const unsigned bits = dst.size;
                     defineConstant(dst.reg.value, 0, bits);
@@ -1365,9 +1874,124 @@ namespace DisasmHeuristics
                     condition.valid = true;
                     recognisedFlagWrite = true;
                 }
-                else
+                else if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER)
                 {
-                    if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER)
+                    const unsigned bits = dst.size;
+                    uint64_t a = 0, b = 0;
+                    unsigned bBits = bits;
+                    if(lookupConstant(dst.reg.value, a) && operandConstant(1, b, bBits))
+                    {
+                        if(src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && dst.size == 64 && src.size == 32)
+                            b = uint64_t(int64_t(int32_t(b)));
+                        uint64_t result = 0;
+                        if(id == ZYDIS_MNEMONIC_ADD)
+                        {
+                            result = a + b;
+                            setFlagsFromAdd(condition.eflags, a, b, result, bits);
+                        }
+                        else if(id == ZYDIS_MNEMONIC_XOR)
+                        {
+                            result = a ^ b;
+                            setFlagsFromLogical(condition.eflags, result, bits);
+                        }
+                        else
+                        {
+                            result = a - b;
+                            setFlagsFromSub(condition.eflags, a, b, result, bits);
+                        }
+                        defineConstant(dst.reg.value, result, bits);
+                        condition.valid = true;
+                        recognisedFlagWrite = true;
+                    }
+                    else
+                        eraseRegister(dst.reg.value);
+                }
+            }
+            else if((id == ZYDIS_MNEMONIC_NEG || id == ZYDIS_MNEMONIC_NOT ||
+                     id == ZYDIS_MNEMONIC_INC || id == ZYDIS_MNEMONIC_DEC ||
+                     id == ZYDIS_MNEMONIC_SHL) && opCount >= 1)
+            {
+                const auto & dst = mZydis[0];
+                if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER)
+                {
+                    const unsigned bits = dst.size;
+                    const uint64_t mask = maskForBits(bits);
+                    uint64_t a = 0;
+                    bool handled = false;
+                    if(lookupConstant(dst.reg.value, a))
+                    {
+                        a &= mask;
+                        if(id == ZYDIS_MNEMONIC_NOT)
+                        {
+                            defineConstant(dst.reg.value, ~a, bits);
+                            handled = true;
+                        }
+                        else if(id == ZYDIS_MNEMONIC_NEG)
+                        {
+                            const uint64_t result = uint64_t(0) - a;
+                            defineConstant(dst.reg.value, result, bits);
+                            setFlagsFromSub(condition.eflags, 0, a, result, bits);
+                            condition.valid = true;
+                            recognisedFlagWrite = true;
+                            handled = true;
+                        }
+                        else if(id == ZYDIS_MNEMONIC_INC || id == ZYDIS_MNEMONIC_DEC)
+                        {
+                            const bool increment = id == ZYDIS_MNEMONIC_INC;
+                            const uint64_t result = (a + (increment ? 1 : uint64_t(~uint64_t(0)))) & mask;
+                            defineConstant(dst.reg.value, result, bits);
+                            if(condition.valid)
+                            {
+                                // INC/DEC preserve CF and define the rest.
+                                const bool carry = (condition.eflags & 1u) != 0;
+                                condition.eflags = kEflagsAllMask;
+                                setFlag(condition.eflags, 6, result == 0);
+                                setFlag(condition.eflags, 7, ((result >> (bits - 1)) & 1) != 0);
+                                setFlag(condition.eflags, 2, parityEven(uint8_t(result & 0xFF)));
+                                const uint64_t signBit = uint64_t(1) << (bits - 1);
+                                setFlag(condition.eflags, 11, increment ? (a == (signBit - 1)) : (a == signBit));
+                                setFlag(condition.eflags, 0, carry);
+                            }
+                            recognisedFlagWrite = condition.valid;
+                            handled = true;
+                        }
+                        else if(opCount >= 2 && mZydis[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                                mZydis[1].imm.value.u == 1)
+                        {
+                            // shl reg, 1: CF is the bit shifted out, OF is
+                            // CF xor SF(result); wider shifts leave OF
+                            // undefined and stay unproven.
+                            const uint64_t result = (a << 1) & mask;
+                            defineConstant(dst.reg.value, result, bits);
+                            const bool carry = ((a >> (bits - 1)) & 1) != 0;
+                            setFlagsFromLogical(condition.eflags, result, bits);
+                            setFlag(condition.eflags, 0, carry);
+                            setFlag(condition.eflags, 11, carry ^ (((result >> (bits - 1)) & 1) != 0));
+                            condition.valid = true;
+                            recognisedFlagWrite = true;
+                            handled = true;
+                        }
+                    }
+                    if(!handled)
+                        eraseRegister(dst.reg.value);
+                }
+            }
+            else if((id == ZYDIS_MNEMONIC_MOVZX || id == ZYDIS_MNEMONIC_MOVSX || id == ZYDIS_MNEMONIC_MOVSXD) && opCount >= 2)
+            {
+                const auto & dst = mZydis[0];
+                const auto & src = mZydis[1];
+                if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER && src.type == ZYDIS_OPERAND_TYPE_REGISTER)
+                {
+                    uint64_t value = 0;
+                    if(lookupConstant(src.reg.value, value))
+                    {
+                        const unsigned srcBits = src.size;
+                        uint64_t result = value & maskForBits(srcBits);
+                        if(id != ZYDIS_MNEMONIC_MOVZX && srcBits < 64 && ((result >> (srcBits - 1)) & 1) != 0)
+                            result |= ~maskForBits(srcBits);
+                        defineConstant(dst.reg.value, result, dst.size);
+                    }
+                    else
                         eraseRegister(dst.reg.value);
                 }
             }
@@ -1466,6 +2090,31 @@ namespace DisasmHeuristics
                     const uint64_t address = uint64_t(src.mem.disp.value) + instruction.address + instruction.length;
                     defineConstant(dst.reg.value, address, dst.size);
                 }
+                else if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER && src.type == ZYDIS_OPERAND_TYPE_MEMORY)
+                {
+                    uint64_t value = uint64_t(src.mem.disp.value);
+                    bool known = true;
+                    if(src.mem.base != ZYDIS_REGISTER_NONE && src.mem.base != ZYDIS_REGISTER_RIP)
+                    {
+                        uint64_t base = 0;
+                        if(lookupConstant(src.mem.base, base))
+                            value += base;
+                        else
+                            known = false;
+                    }
+                    if(src.mem.index != ZYDIS_REGISTER_NONE)
+                    {
+                        uint64_t index = 0;
+                        if(lookupConstant(src.mem.index, index))
+                            value += index * src.mem.scale;
+                        else
+                            known = false;
+                    }
+                    if(known)
+                        defineConstant(dst.reg.value, value, dst.size);
+                    else
+                        eraseRegister(dst.reg.value);
+                }
                 else if(dst.type == ZYDIS_OPERAND_TYPE_REGISTER)
                     eraseRegister(dst.reg.value);
             }
@@ -1524,7 +2173,11 @@ namespace DisasmHeuristics
             // Any instruction that defines a register invalidates its constant
             // unless the pattern above handled it.
             if(!(id == ZYDIS_MNEMONIC_MOV || id == ZYDIS_MNEMONIC_LEA || id == ZYDIS_MNEMONIC_XOR ||
-                 id == ZYDIS_MNEMONIC_SUB || id == ZYDIS_MNEMONIC_AND || id == ZYDIS_MNEMONIC_OR))
+                 id == ZYDIS_MNEMONIC_SUB || id == ZYDIS_MNEMONIC_ADD || id == ZYDIS_MNEMONIC_AND ||
+                 id == ZYDIS_MNEMONIC_OR || id == ZYDIS_MNEMONIC_NEG || id == ZYDIS_MNEMONIC_NOT ||
+                 id == ZYDIS_MNEMONIC_INC || id == ZYDIS_MNEMONIC_DEC || id == ZYDIS_MNEMONIC_SHL ||
+                 id == ZYDIS_MNEMONIC_MOVZX || id == ZYDIS_MNEMONIC_MOVSX ||
+                 id == ZYDIS_MNEMONIC_MOVSXD))
             {
                 collectRegAccesses(mZydis, accesses);
                 for(const auto & access : accesses)
@@ -1565,6 +2218,8 @@ namespace DisasmHeuristics
 
     void Engine::addFinding(Address address, FindingType type, const std::string & detail)
     {
+        if(isPacked(address))
+            return;
         Finding finding;
         finding.address = address;
         finding.type = type;
@@ -1575,6 +2230,8 @@ namespace DisasmHeuristics
     void Engine::addRegion(Address start, Address end, RegionKind kind, double confidence,
                            uint32_t instructionCount, const std::string & reason)
     {
+        if(isPacked(start))
+            return;
         Region region;
         region.start = start;
         region.end = end;

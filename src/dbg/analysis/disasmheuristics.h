@@ -16,8 +16,12 @@
 //
 //   * obfuscated / morphed code: opaque predicates (a conditional branch whose
 //     flags are locally provable), jumps over junk, call/pop get-PC thunks,
-//     push/ret transfers, dead stores and branches into the middle of an
-//     already decoded instruction.
+//     push/ret transfers, dead stores, useless identity instructions
+//     (mov reg,reg / lea reg,[reg] / push+pop of one register / ...), trivial
+//     jumps to the next instruction and branches into the middle of an
+//     already decoded instruction. Switch jump tables reached through a
+//     register (movsxd reg, [table+idx*4]; add reg, base; jmp reg) are
+//     resolved as anchors so their case blocks are not reported dead.
 //
 // The engine is intentionally conservative: a region is reported as dead code
 // only when several independent code features agree, because arbitrary x86-64
@@ -40,6 +44,12 @@ namespace DisasmHeuristics
         Address start = 0;
         Address end = 0;
         bool executable = false;
+        // Set by the engine when the sampled byte entropy of the range is
+        // at/above the packed threshold (compressed/encrypted payload,
+        // e.g. a SteamStub section): such ranges are not scanned for dead
+        // code islands and receive no findings, because decoding ciphertext
+        // as instructions only produces noise.
+        bool packed = false;
 
         Range() = default;
         Range(Address start, Address end, bool executable = false)
@@ -79,6 +89,8 @@ namespace DisasmHeuristics
         DeadStore,                // register written again before any read
         OverlappingInstruction,   // a branch target points inside an instruction
         JumpOverJunk,             // unconditional jump skips non-code bytes
+        UselessInstruction,       // identity instruction injected by a morphing pass
+        JumpToNext,               // branch whose target is the following instruction
     };
 
     struct Finding
@@ -97,6 +109,12 @@ namespace DisasmHeuristics
         // Treat pointer-sized values in non-executable ranges that point into
         // an executable range as weak code anchors (vtables, callbacks, ...).
         bool scanDataPointers = true;
+        // Treat RIP-relative and immediate references from reachable code
+        // that point into an executable range as weak code anchors. This
+        // covers function addresses materialized with lea/mov imm and stored
+        // into tables (stack registration tables, callback slots); without
+        // it such helpers look like dead code.
+        bool followCodeRefs = true;
         // Follow simple absolute jump tables found at indirect jumps.
         bool followJumpTables = true;
 
@@ -260,10 +278,12 @@ namespace DisasmHeuristics
 
         bool anchorAllowed(Address address) const;
         bool isBlockStart(Address address) const;
+        bool isPacked(Address address) const;
 
         void collectPointerAnchors(std::vector<Address> & anchors);
         void collectReferences(Address address, const Decoded & decoded);
         void resolveJumpTargets(Address address, const Decoded & decoded, std::vector<Address> & targets);
+        void resolveRegisterJumpTargets(Address address, std::vector<Address> & targets);
         void traverse(std::vector<Address> anchors);
 
         void detectJunkOverJumps();

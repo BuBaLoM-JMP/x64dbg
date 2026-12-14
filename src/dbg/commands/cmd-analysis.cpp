@@ -91,8 +91,17 @@ bool cbInstrExanalyse(int argc, char* argv[])
 
 bool cbInstrCfanalyse(int argc, char* argv[])
 {
-    bool exceptionDirectory = false;
+    // The exception directory (.pdata) is the most reliable function-boundary source
+    // on x64, so it is used by default; "0"/"false"/"noexdir" opts out (A/B testing).
+    bool exceptionDirectory = true;
     if(argc > 1 && argv[1] != nullptr &&
+            (!_stricmp(argv[1], "0") || !_stricmp(argv[1], "false") || !_stricmp(argv[1], "noexdir")))
+    {
+        exceptionDirectory = false;
+        argc--;
+        argv++;
+    }
+    else if(argc > 1 && argv[1] != nullptr &&
             (!_stricmp(argv[1], "1") || !_stricmp(argv[1], "true") || !_stricmp(argv[1], "exdir")))
     {
         exceptionDirectory = true;

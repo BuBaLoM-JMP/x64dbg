@@ -90,6 +90,7 @@ private:
     {
         duint addr;
         duint from;
+        XREFTYPE type; //classification XrefAdd() would compute at 'from' (for batched typed insert)
     };
 
     std::vector<XREF> mXrefs;

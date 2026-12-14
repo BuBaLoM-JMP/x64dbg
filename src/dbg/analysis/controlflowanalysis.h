@@ -87,6 +87,8 @@ private:
 
     UintSet mBlockStarts;
     UintSet mFunctionStarts;
+    UintSet mSeededFunctionStarts; // subset of mFunctionStarts validated via data pointers
+    std::vector<Range> mExecutableSections; //VA ranges of executable sections (for range computation)
     std::unordered_map<duint, BasicBlock> mBlocks; //start of block -> block
     std::vector<Edge> mEdges; //child -> parent, appended in CFG discovery order
     bool mBuildParentMap = false; //legacy/verify diagnostics need per-child lists
@@ -96,6 +98,8 @@ private:
     std::vector<Range> mFunctionRanges; //function start -> function range TODO: smarter stuff with overlapping ranges
 
     void BasicBlockStarts();
+    void seedDataPointerStarts();
+    bool isTrustedFunctionStart(duint addr) const;
     void BasicBlocks();
     void Functions();
     // Dense implementation of Functions(): same algorithm and iteration order,
@@ -109,6 +113,7 @@ private:
     void VerifyFunctions();
     void FunctionRanges();
     void insertBlock(const BasicBlock & block);
+    bool inExecutableSection(duint addr) const;
     const BasicBlock* findBlock(duint start) const;
     void insertParent(duint child, duint parent);
     const UintList* findParents(duint child) const;
@@ -118,6 +123,7 @@ private:
 
 #ifdef _WIN64
     std::vector<RUNTIME_FUNCTION> mRuntimeFunctions;
+    std::unordered_map<duint, duint> mRuntimeEnds; //runtime function start VA -> exclusive end VA
 #endif // _WIN64
 };
 

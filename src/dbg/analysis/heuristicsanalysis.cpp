@@ -129,18 +129,20 @@ void HeuristicsAnalysis::printSummary() const
         shown++;
     }
 
-    size_t counts[7] = {};
+    size_t counts[9] = {};
     for(const auto & finding : mResult.findings)
         counts[size_t(finding.type)]++;
     dprintf("[heuristics] findings: opaque_taken=%zu opaque_not_taken=%zu call_pop=%zu push_ret=%zu "
-            "dead_store=%zu overlap=%zu jump_over_junk=%zu\n",
+            "dead_store=%zu overlap=%zu jump_over_junk=%zu useless=%zu jump_next=%zu\n",
             counts[size_t(DisasmHeuristics::FindingType::OpaquePredicateTaken)],
             counts[size_t(DisasmHeuristics::FindingType::OpaquePredicateNotTaken)],
             counts[size_t(DisasmHeuristics::FindingType::CallPopGetPc)],
             counts[size_t(DisasmHeuristics::FindingType::PushRet)],
             counts[size_t(DisasmHeuristics::FindingType::DeadStore)],
             counts[size_t(DisasmHeuristics::FindingType::OverlappingInstruction)],
-            counts[size_t(DisasmHeuristics::FindingType::JumpOverJunk)]);
+            counts[size_t(DisasmHeuristics::FindingType::JumpOverJunk)],
+            counts[size_t(DisasmHeuristics::FindingType::UselessInstruction)],
+            counts[size_t(DisasmHeuristics::FindingType::JumpToNext)]);
 
     // Diagnostic dump (X64DBG_HEURISTICS_VERBOSE=1): show the instructions at
     // the first suspicious addresses so false positives can be reviewed.
@@ -177,7 +179,10 @@ void HeuristicsAnalysis::printSummary() const
             if(finding.type != DisasmHeuristics::FindingType::DeadStore &&
                finding.type != DisasmHeuristics::FindingType::OpaquePredicateTaken &&
                finding.type != DisasmHeuristics::FindingType::OpaquePredicateNotTaken &&
-               finding.type != DisasmHeuristics::FindingType::JumpOverJunk)
+               finding.type != DisasmHeuristics::FindingType::JumpOverJunk &&
+               finding.type != DisasmHeuristics::FindingType::UselessInstruction &&
+               finding.type != DisasmHeuristics::FindingType::JumpToNext &&
+               finding.type != DisasmHeuristics::FindingType::OverlappingInstruction)
                 continue;
             char text[MAX_DISASM_BUFFER * 8] = "?";
             if(finding.address >= mBase && finding.address - mBase < mSize &&
@@ -315,6 +320,12 @@ void HeuristicsAnalysis::SetMarkers()
             break;
         case DisasmHeuristics::FindingType::JumpOverJunk:
             text = "heuristics: unconditional jump over junk bytes";
+            break;
+        case DisasmHeuristics::FindingType::UselessInstruction:
+            text = "obfuscation: useless identity instruction";
+            break;
+        case DisasmHeuristics::FindingType::JumpToNext:
+            text = "obfuscation: trivial jump to the following instruction";
             break;
         default:
             break;

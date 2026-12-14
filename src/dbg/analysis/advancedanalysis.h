@@ -53,8 +53,15 @@ public:
         UintMap<CFNode> nodes; //CFNode.start -> CFNode
         UintMap<UintSet> parents; //CFNode.start -> parents
 
-        explicit CFGraph(duint entryPoint)
-            : entryPoint(entryPoint)
+        // The parents map is only consumed by ToDot() (dump mode). Building a
+        // hash set per child for every block of every analysed function made
+        // analyzeFunction allocate thousands of containers whose contents are
+        // then thrown away, so it is skipped unless dumping.
+        bool trackParents;
+
+        explicit CFGraph(duint entryPoint, bool trackParents = true)
+            : entryPoint(entryPoint),
+              trackParents(trackParents)
         {
         }
 
@@ -67,7 +74,7 @@ public:
 
         void AddParent(duint child, duint parent)
         {
-            if(!child || !parent)
+            if(!trackParents || !child || !parent)
                 return;
             auto found = parents.find(child);
             if(found == parents.end())
@@ -130,6 +137,7 @@ protected:
         duint from;
         XREFTYPE type;
         bool valid;
+        bool loop; //the linear pass classes loops as DATA (see findEntryPoints); XrefAdd would call them JMP
     };
 
     std::unordered_set<duint> mEntryPoints;
@@ -138,6 +146,28 @@ protected:
     std::vector<CFGraph> mFunctions;
     std::unordered_map<duint, std::vector<XREF>> mXrefs;
     uint8_t* mEncMap = nullptr;
+
+    // Decode cache shared by all candidate functions of one Analyse() run
+    // (same scheme as ControlFlowAnalysis): overlapping candidates -- and
+    // bogus mid-code candidates whose BFS traverses most of the module --
+    // would otherwise re-decode the same instructions over and over.
+    // Packed per-offset byte: high nibble = instruction length, low nibble
+    // = kind flags below. 0 means "not decoded yet".
+    enum CachedKind : uint8_t
+    {
+        CachedRet = 1 << 0,
+        CachedJump = 1 << 1,
+        CachedCall = 1 << 2,
+    };
+
+    struct CachedBranch
+    {
+        duint dest1; //BranchDestination() (jump/call)
+        duint dest2; //fallthrough address for non-JMP jumps, else 0
+    };
+
+    std::vector<uint8_t> mInstrCache;
+    std::unordered_map<duint, CachedBranch> mBranchCache;
 private:
 
     bool mDump;

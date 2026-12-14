@@ -15,7 +15,16 @@ callbacks and pointer-sized values that point into executable sections, then
 * detects **call/pop** get-PC thunks and **push/ret** control transfers,
 * detects **dead stores** inside a basic block (a register is overwritten
   before its previous value is read),
-* reports branches that land in the middle of an already decoded instruction.
+* reports branches that land in the middle of an already decoded instruction,
+* detects **useless identity instructions** injected by morphing passes
+  (`mov reg,reg`, `lea reg,[reg]`, `add reg,0`, `push`/`pop` of one register,
+  jumps to the following instruction; the hotpatch filler `mov edi,edi` is
+  excluded),
+* resolves **register switch tables** (`movsxd reg,[table+idx*4]; add reg,base;
+  jmp reg`, qword absolute tables and `mov reg,[rip+ptr]; jmp reg`) as anchors,
+  so their case blocks are not misclassified as dead code. An entry run is
+  accepted only when the base added in the instruction chain matches the
+  interpretation it resolves under, or when exactly one interpretation works.
 
 Dead code starts are labelled `dead_code_<rva>` and explained in a comment.
 Junk regions are labelled `junk_<rva>`. All other findings are written as
@@ -45,7 +54,7 @@ The console receives one summary line per run:
 ```text
 [heuristics] summary: reachable_insns=... dead_regions=... dead_bytes=... findings=...
 [heuristics] dead code 0x...-0x... score=... insns=... reason=...
-[heuristics] findings: opaque_taken=... opaque_not_taken=... call_pop=... push_ret=... dead_store=... overlap=... jump_over_junk=...
+[heuristics] findings: opaque_taken=... opaque_not_taken=... call_pop=... push_ret=... dead_store=... overlap=... jump_over_junk=... useless=... jump_next=...
 ```
 
 Set the environment variable `X64DBG_HEURISTICS_VERBOSE=1` to additionally dump

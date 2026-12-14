@@ -1,4 +1,4 @@
-﻿#include "controlflowanalysis.h"
+#include "controlflowanalysis.h"
 #include "console.h"
 #include "module.h"
 #include "TitanEngine/TitanEngine.h"
@@ -24,7 +24,6 @@ namespace
 ControlFlowAnalysis::ControlFlowAnalysis(duint base, duint size, bool exceptionDirectory)
     : Analysis(base, size)
 {
-#ifdef _WIN64
     SHARED_ACQUIRE(LockModules);
 
     auto modInfo = ModInfoFromAddr(base);
@@ -33,11 +32,51 @@ ControlFlowAnalysis::ControlFlowAnalysis(duint base, duint size, bool exceptionD
 
     mModuleBase = modInfo->base;
 
+    if(modInfo->headers != nullptr)
+    {
+        const auto ntHeaders = modInfo->headers;
+        const auto sectionCount = ntHeaders->FileHeader.NumberOfSections;
+        const auto section = IMAGE_FIRST_SECTION(ntHeaders);
+        for(WORD i = 0; i < sectionCount; i++)
+        {
+            const auto & header = section[i];
+            if((header.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+                continue;
+            auto start = modInfo->base + header.VirtualAddress;
+            auto size = std::max<duint>(header.Misc.VirtualSize, header.SizeOfRawData);
+            if(size)
+                mExecutableSections.emplace_back(start, start + size);
+        }
+    }
+
+#ifdef _WIN64
     if(exceptionDirectory)
     {
         mRuntimeFunctions = modInfo->runtimeFunctions;
+        mRuntimeEnds.reserve(mRuntimeFunctions.size());
+        for(const auto & runtimeFunction : mRuntimeFunctions)
+            mRuntimeEnds.emplace(mModuleBase + runtimeFunction.BeginAddress, mModuleBase + runtimeFunction.EndAddress);
     }
 #endif //_WIN64
+}
+
+bool ControlFlowAnalysis::inExecutableSection(duint addr) const
+{
+    for(const auto & section : mExecutableSections)
+        if(addr >= section.first && addr < section.second)
+            return true;
+    return false;
+}
+
+bool ControlFlowAnalysis::isTrustedFunctionStart(duint addr) const
+{
+    if(mSeededFunctionStarts.count(addr))
+        return true;
+#ifdef _WIN64
+    if(mRuntimeEnds.count(addr))
+        return true;
+#endif // _WIN64
+    return false;
 }
 
 void ControlFlowAnalysis::Analyse()
@@ -97,13 +136,52 @@ void ControlFlowAnalysis::SetMarkers()
     {
         AnalysisProfiler::Zone zone("database");
         FunctionDelRange(mBase, mBase + mSize - 1, false);
-        auto size = mFunctionRanges.size();
-        for(auto i = size - 1; i != -1; i--)
+
+        // Add ranges in a deterministic priority order. Spurious mid-function starts (e.g.
+        // call destinations decoded from data during the linear sweep) produce ranges that
+        // overlap the enclosing function's range; FunctionAdd rejects overlapping ranges,
+        // so with hash-map iteration order whichever happened to be added second was
+        // dropped - that could keep the mid-function start and drop the real function,
+        // making the disassembly bracket start mid-function or vanish entirely. Priority:
+        // data-pointer-seeded starts first (validated entry boundaries), then the rest by
+        // ascending length (small, specific ranges win over sprawling garbage ranges).
+        // Ranges are NOT merged: cfanal ranges of neighbouring functions commonly overlap
+        // slightly (shared jump targets), and transitive merging would collapse whole
+        // regions into a single giant range.
+        auto ranges = mFunctionRanges;
+        std::sort(ranges.begin(), ranges.end(), [this](const Range & a, const Range & b)
         {
-            const auto & range = mFunctionRanges[i];
-            FunctionAdd(range.first, range.second, false);
+            const bool aTrusted = mSeededFunctionStarts.count(a.first) != 0;
+            const bool bTrusted = mSeededFunctionStarts.count(b.first) != 0;
+#ifdef _WIN64
+            const bool aRuntime = mRuntimeEnds.count(a.first) != 0;
+            const bool bRuntime = mRuntimeEnds.count(b.first) != 0;
+#else
+            const bool aRuntime = false;
+            const bool bRuntime = false;
+#endif
+            const bool aPriority = aTrusted || aRuntime;
+            const bool bPriority = bTrusted || bRuntime;
+            if(aPriority != bPriority)
+                return aPriority > bPriority;
+            if(!aPriority || aTrusted != bTrusted)
+            {
+                if(aTrusted != bTrusted)
+                    return aTrusted > bTrusted;
+                const duint aLength = a.second - a.first;
+                const duint bLength = b.second - b.first;
+                if(aLength != bLength)
+                    return aLength < bLength;
+            }
+            return a.first < b.first;
+        });
+        duint added = 0;
+        for(const auto & range : ranges)
+        {
+            if(FunctionAdd(range.first, range.second, false))
+                added++;
         }
-        AnalysisProfiler::add("functions_added", size);
+        AnalysisProfiler::add("functions_added", added);
     }
     /*dprintf("digraph ControlFlow {\n");
     int i = 0;
@@ -166,6 +244,13 @@ void ControlFlowAnalysis::BasicBlockStarts()
     uint32_t sampleCounter = 0;
 
     auto bSkipFilling = false;
+    // Padding-boundary heuristic state: the last non-filling instruction before a
+    // filling run. Linkers align function boundaries with INT3/NOP padding, so the
+    // first real instruction after a padding run that follows a RET starts a new
+    // function. (Unconditional JMPs are deliberately not enough: thunk chains in
+    // system modules are separated by the same padding and would flood the result.)
+    bool prevWasRet = false;
+    bool prevWasFilling = false;
     for(duint i = 0; i < mSize;)
     {
         auto addr = mBase + i;
@@ -208,6 +293,14 @@ void ControlFlowAnalysis::BasicBlockStarts()
             // basic block walk needs, the high nibble the instruction length.
             mInstrCache[i] = uint8_t((std::min<size_t>(size, 15) << 4) | cacheKind);
 
+            // First real instruction after a padding run that followed a RET:
+            // a linker-aligned function boundary.
+            if(prevWasFilling && !isFilling && prevWasRet)
+            {
+                mBlockStarts.insert(addr);
+                mFunctionStarts.insert(addr);
+            }
+
             // Original linear sweep side effects (unchanged order/semantics).
             if(bSkipFilling) //handle filling skip mode
             {
@@ -232,6 +325,17 @@ void ControlFlowAnalysis::BasicBlockStarts()
                     mBlockStarts.insert(dest1);
                 if(dest2)
                     mBlockStarts.insert(dest2);
+                // Tail-call heuristic: an unconditional JMP to a padding-preceded
+                // target that is itself inside an executable section enters a
+                // different function (thunk tail call), unlike a jmp to a shared
+                // tail. The exec-section check keeps mid-function labels seeded
+                // from data (e.g. targets in non-exec ranges) out.
+                if(mZydis.GetId() == ZYDIS_MNEMONIC_JMP && dest1 && dest1 >= mBase && dest1 < mBase + mSize && inExecutableSection(dest1))
+                {
+                    const duint destOffset = dest1 - mBase;
+                    if(destOffset == 0 || mData[destOffset - 1] == 0xCC || mData[destOffset - 1] == 0x90)
+                        mFunctionStarts.insert(dest1);
+                }
             }
             else if(isCall)
             {
@@ -248,11 +352,16 @@ void ControlFlowAnalysis::BasicBlockStarts()
                 if(dest1)
                     mBlockStarts.insert(dest1);
             }
+            if(!isFilling)
+                prevWasRet = mZydis.IsBranchType(Zydis::BTRet | Zydis::BTFarRet);
+            prevWasFilling = isFilling;
             i += size;
         }
         else
         {
             mDecodeFailures++;
+            prevWasRet = false;
+            prevWasFilling = false;
             i++;
         }
         if(timed)
@@ -270,7 +379,125 @@ void ControlFlowAnalysis::BasicBlockStarts()
         AnalysisProfiler::add("sweep_sampled_decode_share_ppm", sampledDecodeTicks * 1000000 / sampledTotalTicks);
         AnalysisProfiler::add("sweep_sampled_rest_share_ppm", (sampledTotalTicks - sampledDecodeTicks) * 1000000 / sampledTotalTicks);
     }
+    seedDataPointerStarts();
 }
+
+    // Seed function starts from validated data pointers (function-pointer tables in
+    // .rdata/.data, e.g. initializer/callback arrays). Functions referenced only through
+    // such tables have no call/jump reaching them, so neither the sweep nor the
+    // exception directory marks them - and the disassembly function bracket is missing
+    // at their first instruction. A candidate pointer must be aligned, point into an
+    // executable section of this module, decode as an instruction, and sit at a genuine
+    // entry boundary: preceded by INT3/NOP filling (the usual post-RET padding) or at
+    // the start of the analysed range. The preceding-byte check keeps jump-table entries
+    // and other mid-function labels from being promoted to function starts.
+void ControlFlowAnalysis::seedDataPointerStarts()
+{
+    struct SectionRange
+    {
+        duint start;
+        duint end;
+        bool executable;
+    };
+    std::vector<SectionRange> sections;
+    duint moduleBase = 0;
+    duint moduleSize = 0;
+    {
+        SHARED_ACQUIRE(LockModules);
+        auto modInfo = ModInfoFromAddr(mBase);
+        if(modInfo != nullptr && modInfo->headers != nullptr)
+        {
+            moduleBase = modInfo->base;
+            moduleSize = ModSizeFromAddr(moduleBase);
+            const auto ntHeaders = modInfo->headers;
+            const auto sectionCount = ntHeaders->FileHeader.NumberOfSections;
+            const auto section = IMAGE_FIRST_SECTION(ntHeaders);
+            for(WORD i = 0; i < sectionCount; i++)
+            {
+                const auto & header = section[i];
+                auto start = modInfo->base + header.VirtualAddress;
+                auto size = std::max<duint>(header.Misc.VirtualSize, header.SizeOfRawData);
+                if(size == 0)
+                    continue;
+                auto end = start + size;
+                start = std::max(start, moduleBase);
+                end = std::min(end, moduleBase + moduleSize);
+                if(end <= start)
+                    continue;
+                sections.push_back({ start, end, (header.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 });
+            }
+        }
+    }
+    if(sections.empty())
+        return;
+
+    auto considerTarget = [this](duint target) -> bool
+    {
+        if(target < mBase || target >= mBase + mSize || mFunctionStarts.count(target))
+            return false;
+        if(!inExecutableSection(target))
+            return false;
+        const duint targetOffset = target - mBase;
+        if(targetOffset != 0)
+        {
+            const unsigned char prev = mData[targetOffset - 1];
+            if(prev != 0xCC && prev != 0x90) //INT3/NOP filling only
+                return false;
+        }
+        if(!mZydis.Decode(target, translateAddr(target), std::min<size_t>(MAX_DISASM_BUFFER, (size_t)(mSize - targetOffset))))
+            return false;
+        mBlockStarts.insert(target);
+        mFunctionStarts.insert(target);
+        mSeededFunctionStarts.insert(target);
+        return true;
+    };
+
+    // Scan pointer-sized values in the non-executable sections of the whole module. The
+    // analysed range may be a single region (GUI cfanal on the current selection) with
+    // .rdata outside it; those parts are read from the debuggee in chunks instead of
+    // from the analysis buffer.
+    duint seeded = 0;
+    std::vector<unsigned char> chunk;
+    for(const auto & section : sections)
+    {
+        if(section.executable)
+            continue;
+        for(duint chunkStart = section.start; chunkStart < section.end;)
+        {
+            const duint chunkSize = std::min<duint>(section.end - chunkStart, 1024 * 1024);
+            const unsigned char* bytes = nullptr;
+            if(chunkStart >= mBase && chunkStart + chunkSize <= mBase + mSize)
+            {
+                bytes = translateAddr(chunkStart);
+            }
+            else
+            {
+                if(chunk.size() < (size_t)chunkSize)
+                    chunk.resize((size_t)chunkSize);
+                if(!MemRead(chunkStart, chunk.data(), (size_t)chunkSize))
+                {
+                    chunkStart += chunkSize;
+                    continue;
+                }
+                bytes = chunk.data();
+            }
+            for(duint off = 0; off + sizeof(duint) <= chunkSize; off += sizeof(duint))
+            {
+                duint target = 0;
+                memcpy(&target, bytes + off, sizeof(target));
+                if(considerTarget(target))
+                    seeded++;
+            }
+            chunkStart += chunkSize;
+        }
+    }
+    if(seeded)
+    {
+        AnalysisProfiler::add("datapointer_function_starts", seeded);
+        dprintf("%u function starts seeded from data pointers...\n", DWORD(seeded));
+    }
+}
+
 
 void ControlFlowAnalysis::BasicBlocks()
 {
@@ -485,6 +712,7 @@ namespace
     struct ViewBlock
     {
         duint start;
+        duint end; //address of the block's last instruction
         duint function;
         uint32_t left; //index into the view, NoBlock = no such block
         uint32_t right;
@@ -502,15 +730,39 @@ namespace
             return view[block.left].function;
         if(block.right != NoBlock && view[block.right].function)
             return view[block.right].function;
-        // Parents stay in insertion order, so the first parent with a known
-        // function is the same one the hash set would have produced.
+        // Choose among parents with a known function by plausibility, not edge
+        // insertion order: edges are recorded in block-walk order, so a garbage
+        // block decoded from data that happens to jump here could otherwise steal
+        // the block from its real function (attaching a whole fallthrough chain to
+        // an unrelated function and truncating the real one's range). Preference:
+        // (0) fallthrough-adjacent parent (its last instruction falls through to
+        // this block), (1) parent that is its function's entry block, (2) nearest
+        // preceding parent; ties keep the first candidate in edge order.
+        duint bestFunction = 0;
+        int bestTier = 100;
+        duint bestParentStart = 0;
+        bool haveCandidate = false;
         for(uint32_t i = 0; i < block.parentCount; i++)
         {
-            auto function = view[edges[block.firstParent + i]].function;
-            if(function)
-                return function;
+            const auto & parent = view[edges[block.firstParent + i]];
+            if(!parent.function)
+                continue;
+            int tier;
+            if(parent.end < block.start && block.start - parent.end <= 15)
+                tier = 0;
+            else if(parent.function == parent.start)
+                tier = 1;
+            else
+                tier = 2;
+            if(!haveCandidate || tier < bestTier || (tier == bestTier && parent.start < block.start && parent.start > bestParentStart))
+            {
+                bestFunction = parent.function;
+                bestTier = tier;
+                bestParentStart = parent.start;
+                haveCandidate = true;
+            }
         }
-        return 0;
+        return bestFunction;
     }
 }
 
@@ -561,6 +813,7 @@ void ControlFlowAnalysis::FunctionsDense()
     {
         auto & block = view[slot];
         block.start = it.first;
+        block.end = it.second.end;
         block.function = 0;
         block.left = NoBlock;
         block.right = NoBlock;
@@ -647,15 +900,74 @@ void ControlFlowAnalysis::FunctionsDense()
 
     {
     AnalysisProfiler::Zone zone("Functions::classify");
+    // Trusted-start claiming (per-function recursive descent, like Ghidra's
+    // FollowFlow): from each trusted start (exception directory / data-pointer
+    // seeds) claim every block reachable through jump/fallthrough edges without
+    // entering another trusted start. Claimed blocks are assigned to that function
+    // up front, so garbage parents decoded from data cannot steal fallthrough
+    // chains the way plain parent voting could. Unclaimed blocks fall through to
+    // the classification below unchanged.
+    {
+        std::vector<uint32_t> queue;
+        auto claim = [&](uint32_t root)
+        {
+            queue.clear();
+            queue.push_back(root);
+            const duint funcStart = view[root].start;
+            size_t head = 0;
+            while(head < queue.size())
+            {
+                const uint32_t cur = queue[head++];
+                auto & block = view[cur];
+                if(block.function)
+                    continue;
+                if(cur != root && block.isFunctionStart && isTrustedFunctionStart(block.start))
+                    continue; //do not enter another trusted function
+                block.function = funcStart;
+                auto & functionBlocks = mFunctions[funcStart];
+                functionBlocks.push_back(block.start);
+                if(block.left != NoBlock && !view[block.left].function)
+                    queue.push_back(block.left);
+                if(block.right != NoBlock && block.right != block.left && !view[block.right].function)
+                    queue.push_back(block.right);
+            }
+        };
+        for(size_t i = 0; i < view.size(); i++)
+        {
+            if(view[i].isFunctionStart && isTrustedFunctionStart(view[i].start))
+                claim(uint32_t(i));
+        }
+        // Entry blocks of claimed functions must exist even when their start block
+        // was claimed by an earlier function (overlapping order): ensure every
+        // trusted start has an mFunctions entry so ranges are emitted.
+        for(size_t i = 0; i < view.size(); i++)
+        {
+            if(view[i].isFunctionStart && isTrustedFunctionStart(view[i].start))
+            {
+                auto & functionBlocks = mFunctions[view[i].start];
+                (void)functionBlocks;
+            }
+        }
+    }
+
     delayed.reserve(view.size() / 4);
-    for(size_t i = 0; i < view.size(); i++)
+    // Classify in ascending address order, as the historical ordered-map iteration
+    // did: fallthrough parents almost always sit at lower addresses, so chains
+    // resolve in the first pass. Hash-map iteration order made a single delayed
+    // pass miss every block downstream of the first out-of-order link, truncating
+    // function ranges (e.g. a function ending at its first conditional jump).
+    std::vector<uint32_t> classifyOrder(view.size());
+    for(uint32_t i = 0; i < view.size(); i++)
+        classifyOrder[i] = i;
+    std::sort(classifyOrder.begin(), classifyOrder.end(), [&view](uint32_t a, uint32_t b)
+    {
+        return view[a].start < view[b].start;
+    });
+    for(auto i : classifyOrder)
     {
         auto & block = view[i];
         if(block.function)
-        {
-            DebugBreak(); //this should not happen
-            continue;
-        }
+            continue; //already claimed by a trusted-start traversal
         if(!block.hasParents || block.isFunctionStart) //no parents = function start
         {
             block.function = block.start;
@@ -681,14 +993,30 @@ void ControlFlowAnalysis::FunctionsDense()
     auto resolved = 0;
     {
         AnalysisProfiler::Zone zone("Functions::delayed");
-        for(auto i : delayed)
+        // Repeat until no progress: a block whose parents are themselves delayed
+        // (loops, long fallthrough chains) needs one pass per dependency level
+        // when the delayed list is not in dependency order.
+        bool progress = true;
+        while(progress)
         {
-            auto & block = view[i];
-            auto function = resolveFunctionStart(view, edges, block);
-            if(!function)
-                continue;
-            block.function = function;
-            resolved++;
+            progress = false;
+            size_t kept = 0;
+            for(size_t i = 0; i < delayed.size(); i++)
+            {
+                auto & block = view[delayed[i]];
+                auto function = resolveFunctionStart(view, edges, block);
+                if(!function)
+                {
+                    delayed[kept++] = delayed[i];
+                    continue;
+                }
+                block.function = function;
+                resolved++;
+                progress = true;
+            }
+            delayed.resize(kept);
+            if(delayed.empty())
+                break;
         }
     }
     dprintf("%d/%d delayed blocks resolved (%d/%d still left, probably unreferenced functions)\n", resolved, delayedCount, delayedCount - resolved, int(view.size()));
@@ -717,9 +1045,55 @@ void ControlFlowAnalysis::FunctionsLegacy(bool quiet)
     std::vector<DelayedBlock> delayedBlocks;
     {
     AnalysisProfiler::Zone zone("Functions::classify");
-    for(auto & it : mBlocks)
+    // Trusted-start claiming, matching the dense path (see FunctionsDense).
     {
-        auto block = &it.second;
+        std::vector<BasicBlock*> queue;
+        auto claim = [&](BasicBlock* root)
+        {
+            queue.clear();
+            queue.push_back(root);
+            const duint funcStart = root->start;
+            size_t head = 0;
+            while(head < queue.size())
+            {
+                auto block = queue[head++];
+                if(block->function)
+                    continue;
+                if(block != root && mFunctionStarts.count(block->start) && isTrustedFunctionStart(block->start))
+                    continue; //do not enter another trusted function
+                block->function = funcStart;
+                mFunctions[funcStart].push_back(block->start);
+                auto left = const_cast<BasicBlock*>(findBlock(block->left));
+                if(left && !left->function)
+                    queue.push_back(left);
+                auto right = const_cast<BasicBlock*>(findBlock(block->right));
+                if(right && right != left && !right->function)
+                    queue.push_back(right);
+            }
+        };
+        for(auto & it : mBlocks)
+        {
+            if(mFunctionStarts.count(it.first) && isTrustedFunctionStart(it.first))
+                claim(&it.second);
+        }
+        for(auto & it : mBlocks)
+        {
+            if(mFunctionStarts.count(it.first) && isTrustedFunctionStart(it.first))
+                (void)mFunctions[it.first]; //ensure entry exists
+        }
+    }
+
+    // Ascending address order, matching the dense path (see FunctionsDense).
+    std::vector<BasicBlock*> orderedBlocks;
+    orderedBlocks.reserve(mBlocks.size());
+    for(auto & it : mBlocks)
+        orderedBlocks.push_back(&it.second);
+    std::sort(orderedBlocks.begin(), orderedBlocks.end(), [](const BasicBlock* a, const BasicBlock* b)
+    {
+        return a->start < b->start;
+    });
+    for(auto block : orderedBlocks)
+    {
         auto parents = findParents(block->start);
         if(!block->function)
         {
@@ -742,8 +1116,7 @@ void ControlFlowAnalysis::FunctionsLegacy(bool quiet)
                     block->function = function;
             }
         }
-        else
-            DebugBreak(); //this should not happen
+        //else: already claimed by a trusted-start traversal
     }
     }
     auto delayedCount = int(delayedBlocks.size());
@@ -752,14 +1125,21 @@ void ControlFlowAnalysis::FunctionsLegacy(bool quiet)
     auto resolved = 0;
     {
         AnalysisProfiler::Zone zone("Functions::delayed");
-    for(auto & delayedBlock : delayedBlocks)
+    // Repeat until no progress, matching the dense path (see FunctionsDense).
+    bool progress = true;
+    while(progress)
     {
-        auto block = delayedBlock.first;
-        auto parents = delayedBlock.second;
-        auto function = findFunctionStart(block, parents);
-        if(!function)
+        progress = false;
+        size_t kept = 0;
+        for(size_t i = 0; i < delayedBlocks.size(); i++)
         {
-            continue;
+            auto block = delayedBlocks[i].first;
+            auto parents = delayedBlocks[i].second;
+            auto function = findFunctionStart(block, parents);
+            if(!function)
+            {
+                delayedBlocks[kept++] = delayedBlocks[i];
+                continue;
             /*dprintf("unresolved block %s\n", blockToString(block).c_str());
             if(parents)
             {
@@ -772,9 +1152,14 @@ void ControlFlowAnalysis::FunctionsLegacy(bool quiet)
             dprintf("left: %s\n", blockToString(findBlock(block->left)).c_str());
             dprintf("right: %s\n", blockToString(findBlock(block->right)).c_str());
             return;*/
+            }
+            block->function = function;
+            resolved++;
+            progress = true;
         }
-        block->function = function;
-        resolved++;
+        delayedBlocks.resize(kept);
+        if(delayedBlocks.empty())
+            break;
     }
     }
     if(!quiet)
@@ -844,20 +1229,102 @@ void ControlFlowAnalysis::VerifyFunctions()
 
 void ControlFlowAnalysis::FunctionRanges()
 {
-    //iterate over the functions and then find the deepest block = function end
+    // Iterate over the functions and then find the deepest block = function end.
+    // Only blocks in executable sections count: the linear sweep also decodes data
+    // sections as code, and garbage blocks reached through such data (assigned to a
+    // function through parent chains) would otherwise stretch the range across the
+    // whole module, swallowing every real function inside it.
+    struct TempRange
+    {
+        duint start;
+        std::vector<duint> ends; //ends of this function's executable blocks
+    };
+    std::vector<TempRange> temps;
+    temps.reserve(mFunctions.size());
     for(const auto & function : mFunctions)
     {
-        auto start = function.first;
-        auto end = start;
+        TempRange temp{ function.first, {} };
         for(auto blockstart : function.second)
         {
             auto block = findBlock(blockstart);
             if(!block)
-                __debugbreak(); //this shouldn't happen
-            if(block->end > end)
-                end = block->end;
+                continue; //claimed block not in mBlocks (cannot happen by construction)
+            if(inExecutableSection(blockstart))
+                temp.ends.push_back(block->end);
         }
-        mFunctionRanges.push_back({ start, end });
+        temps.push_back(std::move(temp));
+    }
+
+#ifdef _WIN64
+    // Runtime functions whose block was never created (mid-block begins) still get a
+    // range from the exception directory below. Only those inside the analysed range:
+    // a region-scoped analysis (GUI selection) must not emit ranges outside it.
+    for(const auto & kv : mRuntimeEnds)
+    {
+        if(kv.first >= mBase && kv.first < mBase + mSize && mFunctions.find(kv.first) == mFunctions.end())
+            temps.push_back({ kv.first, {} });
+    }
+#endif // _WIN64
+
+    // Clip each range at the next REAL function's start: a function cannot extend
+    // into the next one, even when shared tails or absorbed garbage blocks reach
+    // past it. Only trusted starts (runtime/.pdata, data-pointer seeds) and starts
+    // with at least one executable block count as clip boundaries - a garbage
+    // mid-function start must not truncate its enclosing function to zero length.
+    std::sort(temps.begin(), temps.end(), [](const TempRange & a, const TempRange & b)
+    {
+        return a.start < b.start;
+    });
+    for(size_t i = 0; i < temps.size(); i++)
+    {
+        duint limit = mBase + mSize;
+        for(size_t j = i + 1; j < temps.size(); j++)
+        {
+            const bool trusted = mSeededFunctionStarts.count(temps[j].start) != 0
+#ifdef _WIN64
+                                 || mRuntimeEnds.count(temps[j].start) != 0
+#endif
+                ;
+            if(trusted || !temps[j].ends.empty())
+            {
+                limit = temps[j].start;
+                break;
+            }
+        }
+        duint end = temps[i].start;
+        for(duint blockEnd : temps[i].ends)
+            if(blockEnd < limit && blockEnd > end)
+                end = blockEnd;
+#ifdef _WIN64
+        // Exception-directory boundaries are authoritative when present: the runtime
+        // end is exact even when tail blocks were assigned elsewhere, so use it
+        // (trimmed of trailing alignment padding) instead of the block maximum.
+        auto rit = mRuntimeEnds.find(temps[i].start);
+        if(rit != mRuntimeEnds.end())
+        {
+            const duint runtimeEnd = rit->second; //exclusive
+            if(runtimeEnd > temps[i].start && runtimeEnd <= mBase + mSize)
+            {
+                end = runtimeEnd - 1;
+                while(end > temps[i].start && end > mBase && end < mBase + mSize && (mData[end - mBase] == 0xCC || mData[end - mBase] == 0x90))
+                    end--;
+            }
+        }
+#endif // _WIN64
+        // Drop degenerate zero-length ranges with no blocks and no trusted source:
+        // they are sweep artifacts (single-byte ret/jmp stubs in padding) that only
+        // add bracket noise in the disassembly.
+        if(end == temps[i].start && temps[i].ends.empty())
+        {
+            const bool trusted = mSeededFunctionStarts.count(temps[i].start) != 0
+#ifdef _WIN64
+                                 || mRuntimeEnds.count(temps[i].start) != 0
+#endif
+                ;
+            if(!trusted)
+                continue;
+        }
+        mFunctionRanges.push_back({ temps[i].start, end });
     }
 }
 
@@ -865,10 +1332,7 @@ void ControlFlowAnalysis::insertBlock(const BasicBlock & block)
 {
     auto result = mBlocks.emplace(block.start, block);
     if(!result.second)
-    {
-        DebugBreak();
-        result.first->second = block;
-    }
+        result.first->second = block; //overlapping block walks overwrite (historical)
 }
 
 const ControlFlowAnalysis::BasicBlock* ControlFlowAnalysis::findBlock(duint start) const
@@ -911,13 +1375,34 @@ duint ControlFlowAnalysis::findFunctionStart(const BasicBlock* block, const Uint
     auto right = findBlock(block->right);
     if(right && right->function)
         return right->function;
+    // Parent preference mirrors the dense path (see resolveFunctionStart):
+    // fallthrough-adjacent parent, then function-entry parent, then nearest
+    // preceding parent - not raw edge insertion order.
+    duint bestFunction = 0;
+    int bestTier = 100;
+    duint bestParentStart = 0;
+    bool haveCandidate = false;
     for(auto start : *parents)
     {
         auto parent = findBlock(start);
-        if(parent->function)
-            return parent->function;
+        if(!parent || !parent->function)
+            continue;
+        int tier;
+        if(parent->end < block->start && block->start - parent->end <= 15)
+            tier = 0;
+        else if(parent->function == parent->start)
+            tier = 1;
+        else
+            tier = 2;
+        if(!haveCandidate || tier < bestTier || (tier == bestTier && parent->start < block->start && parent->start > bestParentStart))
+        {
+            bestFunction = parent->function;
+            bestTier = tier;
+            bestParentStart = parent->start;
+            haveCandidate = true;
+        }
     }
-    return 0;
+    return bestFunction;
 }
 
 String ControlFlowAnalysis::blockToString(const BasicBlock* block)

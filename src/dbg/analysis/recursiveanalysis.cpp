@@ -1,5 +1,4 @@
 #include "recursiveanalysis.h"
-#include <queue>
 #include "analysis_profiler.h"
 #include "console.h"
 #include "module.h"
@@ -165,9 +164,41 @@ void RecursiveAnalysis::SetMarkers()
     //set xrefs
     {
         AnalysisProfiler::Zone zone("RecursiveAnalysis::xrefs_database");
-        for(const auto & xref : mXrefs)
-            XrefAdd(xref.addr, xref.from);
-        AnalysisProfiler::add("xrefs_added", mXrefs.size());
+        const duint modBase = ModBaseFromAddr(mBase);
+        const duint modSize = modBase ? ModSizeFromAddr(modBase) : 0;
+        if(modBase && modSize)
+        {
+            // Batched typed insert: XrefAdd() per reference re-disassembles
+            // the source instruction and re-acquires the cross-reference
+            // lock for every single edge. Types were recorded during the
+            // BFS with exactly XrefAdd's classification rules.
+            const duint modHash = ModHashFromAddr(modBase);
+            duint added = 0;
+            const size_t batch = 32768;
+            std::vector<XREF_EDGE> edges;
+            std::vector<XREFTYPE> types;
+            edges.reserve(std::min(mXrefs.size(), batch));
+            types.reserve(std::min(mXrefs.size(), batch));
+            for(size_t offset = 0; offset < mXrefs.size(); offset += batch)
+            {
+                const size_t count = std::min(batch, mXrefs.size() - offset);
+                edges.clear();
+                types.clear();
+                for(size_t i = 0; i < count; i++)
+                {
+                    edges.push_back({ mXrefs[offset + i].addr, mXrefs[offset + i].from });
+                    types.push_back(mXrefs[offset + i].type);
+                }
+                added += XrefAddMultiTyped(modBase, modSize, modHash, edges.data(), types.data(), duint(count));
+            }
+            AnalysisProfiler::add("xrefs_added", added);
+        }
+        else
+        {
+            for(const auto & xref : mXrefs)
+                XrefAdd(xref.addr, xref.from);
+            AnalysisProfiler::add("xrefs_added", mXrefs.size());
+        }
     }
 
     {
@@ -186,15 +217,16 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
     //first pass: BFS through the disassembly starting at entryPoint
     CFGraph graph(entryPoint);
     UintSet visited;
-    std::queue<duint> queue;
+    // Flat FIFO queue (vector + head index) instead of std::queue's deque.
+    std::vector<duint> queue;
+    size_t queueHead = 0;
     visited.reserve(1024);
-    queue.push(graph.entryPoint);
+    queue.push_back(graph.entryPoint);
     {
         AnalysisProfiler::Zone zone("RecursiveAnalysis::pass1_bfs");
-    while(!queue.empty())
+    while(queueHead < queue.size())
     {
-        auto start = queue.front();
-        queue.pop();
+        auto start = queue[queueHead++];
         if(visited.count(start)) //already visited
             continue;
         visited.insert(start);
@@ -229,6 +261,10 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
             XREF xref;
             xref.addr = 0;
             xref.from = (duint)mZydis.Address();
+            // Same classification XrefAdd() would compute for this 'from'
+            // (see disasm_fast fillbasicinfo): recorded now so SetMarkers can
+            // use the batched typed insert without re-disassembling.
+            xref.type = mZydis.IsCall() ? XREF_CALL : (mZydis.IsJump() || mZydis.IsLoop()) ? XREF_JMP : XREF_DATA;
             for(auto i = 0; i < mZydis.OpCount(); i++)
             {
                 auto dest = (duint)mZydis.ResolveOpValue(i, [](ZydisRegister) -> uint64_t
@@ -275,7 +311,7 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
                             for(index = 0; index < actualSize; index++)
                             {
                                 node.exits.push_back(switchTable()[index]);
-                                queue.emplace(switchTable()[index]);
+                                queue.push_back(switchTable()[index]);
                                 xref.addr = switchTable()[index];
                                 mXrefs.push_back(xref);
                             }
@@ -292,9 +328,9 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
 
                 //enqueue branch destinations
                 if(node.brtrue)
-                    queue.push(node.brtrue);
+                    queue.push_back(node.brtrue);
                 if(node.brfalse)
-                    queue.push(node.brfalse);
+                    queue.push_back(node.brfalse);
 
                 break;
             }
@@ -400,7 +436,9 @@ void RecursiveAnalysis::analyzeFunction(duint entryPoint)
     AnalysisProfiler::add("nodes", graph.nodes.size());
     AnalysisProfiler::add("xrefs", mXrefs.size() - xrefsBefore);
     AnalysisProfiler::function(entryPoint, AnalysisProfiler::ticks() - functionStartTicks, graph.nodes.size(), pass1Instructions);
-    mFunctions.emplace(entryPoint, graph);
+    // Move, don't copy: emplace(entry, graph) deep-copied every node of the
+    // graph's hash maps and instruction vectors for every analysed function.
+    mFunctions.emplace(entryPoint, std::move(graph));
 }
 
 void RecursiveAnalysis::analyzeLoops(duint entryPoint)
@@ -421,8 +459,13 @@ void RecursiveAnalysis::analyzeLoops(duint entryPoint)
     // Thanks to DefCon42 for help with the algorithm!
     std::vector<duint> stack;
     stack.push_back(entryPoint);
-    std::set<duint> visited;
-    std::map<duint, std::vector<duint>> state;
+    // visited/state are only ever looked up and inserted by key (never
+    // iterated in order), so hash containers match the tree versions'
+    // behaviour exactly while avoiding a log-factor per block on big graphs.
+    UintSet visited;
+    visited.reserve(graph->nodes.size());
+    std::unordered_map<duint, std::vector<duint>> state;
+    state.reserve(graph->nodes.size());
 
     while(!stack.empty())
     {
